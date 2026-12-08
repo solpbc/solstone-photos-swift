@@ -220,12 +220,30 @@ public nonisolated enum FolderPhotoSyncRunner {
                   )
             else { return }
 
+            // Consume and durably persist `pendingActivate = false` BEFORE sending `scan/start(activate: true)`
+            // (at-most-once activation). If the journal accepts `scan/start`, the reply is lost on the wire,
+            // and the owner then clicks Sources -> Turn off before the worker retries, the retry sends
+            // `activate: false` and cannot resurrect the tombstone; if the owner did NOT turn it off,
+            // `activate: false` still succeeds on retry because the tombstone was already cleared.
+            if full.start.activate && state.pendingActivate {
+                state.pendingActivate = false
+                guard await Self.mergeConcurrentMutations(
+                    into: &state,
+                    currentPolicy: scanPolicy,
+                    seenConfigGeneration: &seenConfigGeneration,
+                    seenOlderScanRequested: &seenOlderScanRequested,
+                    seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                    host: host
+                ) else { return }
+                guard await host.commitState(state, status: nil) else { return }
+            }
+
             switch await transport.postScanStart(full.start) {
             case .ok(let startResp):
                 guard let afterStart = await host.livePolicy(), afterStart.canSyncMetadata else { return }
-                let consumedActivate = full.start.activate && state.pendingActivate
+                let seededSetup = !state.initialSetupSent
                 state.markScanStarted(collection: startResp.collection, activated: full.start.activate)
-                if consumedActivate {
+                if seededSetup {
                     guard await Self.mergeConcurrentMutations(
                         into: &state,
                         currentPolicy: afterStart,
@@ -251,17 +269,15 @@ public nonisolated enum FolderPhotoSyncRunner {
             case .transient:
                 return
             case .rejected:
-                if !full.start.activate {
-                    await Self.refreshTurnedOffStatus(
-                        folderID: folderID,
-                        state: &state,
-                        seenConfigGeneration: &seenConfigGeneration,
-                        seenOlderScanRequested: &seenOlderScanRequested,
-                        seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
-                        host: host,
-                        transport: transport
-                    )
-                }
+                await Self.refreshTurnedOffStatus(
+                    folderID: folderID,
+                    state: &state,
+                    seenConfigGeneration: &seenConfigGeneration,
+                    seenOlderScanRequested: &seenOlderScanRequested,
+                    seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                    host: host,
+                    transport: transport
+                )
                 return
             }
 
@@ -486,6 +502,11 @@ public nonisolated enum FolderPhotoSyncRunner {
             if resp.status.state == "off" {
                 return
             }
+            if resp.status.state == "paused" {
+                // Folder is paused in the journal: retain pending wanted leases for resume and
+                // do not prepare, read, or upload them on this pass.
+                return
+            }
         case .disabled:
             await host.markFolderPhotosDisabled(); return
         case .scanRestart:
@@ -508,6 +529,7 @@ public nonisolated enum FolderPhotoSyncRunner {
               preWantedPolicy.canTransferPixels
         else { return }
 
+        var holdRetainedLeases = false
         switch await transport.fetchWanted(folderID: folderID, limit: wantedLimit) {
         case .ok(let wantedResp):
             // Re-check live folder policy BEFORE committing or reading pixels so any pause,
@@ -527,6 +549,7 @@ public nonisolated enum FolderPhotoSyncRunner {
                 host: host
             ) else { return }
             guard await host.commitState(state, status: nil) else { return }
+            holdRetainedLeases = wantedResp.paused || wantedResp.backpressured
         case .disabled:
             await host.markFolderPhotosDisabled(); return
         case .scanRestart:
@@ -540,6 +563,13 @@ public nonisolated enum FolderPhotoSyncRunner {
         case .busy(let seconds):
             await Self.scheduleBusy(seconds: seconds, host: host); return
         case .transient, .rejected:
+            return
+        }
+
+        // When the journal reports folder pause (`paused: true`) or backpressure (`backpressured: true`),
+        // retain any previously leased items in `pendingWanted` for resume without preparing, reading,
+        // or uploading them on this pass.
+        if holdRetainedLeases {
             return
         }
 

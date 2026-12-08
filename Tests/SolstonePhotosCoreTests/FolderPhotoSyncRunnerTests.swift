@@ -939,6 +939,7 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
             private let lock = NSLock()
             var tombstone = false
             var failNextBatch = false
+            var dropNextScanStartReply = false
             var collectionActive = false
 
             func hTurnOff() {
@@ -961,6 +962,11 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
                         self.tombstone = false
                     }
                     self.collectionActive = true
+                    if self.dropNextScanStartReply {
+                        self.dropNextScanStartReply = false
+                        // Server accepted scan/start (cleared tombstone), but reply was lost on the wire!
+                        return .transient
+                    }
                     return .ok(FolderPhotoScanStartResponse(ok: true, collection: .folder(deviceCID: "cid-1", folderID: req.folderID)))
                 }
             }
@@ -1030,8 +1036,8 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
             }
         }
 
-        // 1. Fresh folder setup activates once (`activate: true`), persists `pendingActivate = false`
-        //    immediately on `scan/start` OK so even an interrupted batch retry sends `activate: false`.
+        // 1. Brand-new folder setup uses `activate: false` (succeeds for new collections without ever
+        //    clearing a tombstone). Even an interrupted batch retry sends `activate: false`.
         let ready = self.readyState()
         var initialState = ready.0
         let cid = ready.1
@@ -1040,6 +1046,7 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         initialState.items[cid]?.syncedRevision = nil
         initialState.items[cid]?.syncedRelPath = nil
         initialState.items[cid]?.syncedAvailability = nil
+        XCTAssertEqual(initialState.pendingActivate, false, "New folder setup must not set pendingActivate")
 
         let policy = FolderPhotoLivePolicy(
             folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
@@ -1056,26 +1063,26 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         transport.statusResponder = { journal.status(folderID: $0) }
         transport.wantedResponder = { fid, _ in journal.wanted(folderID: fid, cid: cid) }
 
-        // Pass 1: `scan/start` succeeds with `activate: true`, then `scan/batch` fails transiently.
+        // Pass 1: New collection `scan/start` succeeds with `activate: false`, then `scan/batch` fails transiently.
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
-        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [true])
-        XCTAssertEqual(host.persistedState?.pendingActivate, false, "pendingActivate must clear as soon as scan/start succeeds")
+        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [false])
+        XCTAssertEqual(host.persistedState?.pendingActivate, false)
         XCTAssertEqual(host.persistedState?.needsFullScan, true)
         XCTAssertEqual(transport.uploadCount, 0)
 
         // H clicks Sources -> Turn off BEFORE the interrupted full scan retries.
         journal.hTurnOff()
 
-        // Pass 2 (queued retry of interrupted full scan): MUST send `activate: false`, leave tombstone intact,
-        // upload 0 pixels, and refresh status -> `.off`.
+        // Pass 2 (queued retry of interrupted full scan): sends `activate: false`, leaves tombstone intact,
+        // uploads 0 pixels, and refreshes status -> "off".
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
-        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [true, false])
+        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [false, false])
         XCTAssertTrue(journal.isTurnedOff(), "Queued full scan retry must leave H turn_off tombstone intact")
         XCTAssertEqual(host.persistedState?.lastStatus?.state, "off")
         XCTAssertEqual(transport.uploadCount, 0)
         XCTAssertEqual(transport.wantedFetchCount, 0)
 
-        // Pass 3 (simulated app restart reloading persisted JSON + routine `handleScanRestart` / `restartSetup`):
+        // Pass 3 (simulated app restart reloading persisted JSON + routine `handleScanRestart` / `restartSetup` / ordinary repoint):
         let reloadedData = try XCTUnwrap(host.persistedState).toJSONData()
         var restartedState = FolderPhotoSyncState.fromJSONData(reloadedData)
         XCTAssertEqual(restartedState.pendingActivate, false, "Persisted pendingActivate=false must survive restart")
@@ -1085,43 +1092,220 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         XCTAssertEqual(restartedState.pendingActivate, false)
         let restartedHost = MockRunnerHost(policy: policy, state: restartedState)
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: restartedHost, transport: transport)
-        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [true, false, false])
+        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [false, false, false])
         XCTAssertTrue(journal.isTurnedOff(), "Restarted full scan must leave H turn_off tombstone intact")
         XCTAssertEqual(restartedHost.persistedState?.lastStatus?.state, "off")
         XCTAssertEqual(transport.uploadCount, 0)
         XCTAssertEqual(transport.wantedFetchCount, 0)
 
-        // Pass 4 (subsequent steady tick while off): skips scan/start spam, stays off, 0 pixels.
-        let startsBeforeSteadyOff = transport.scanStartRequests.count
+        // Pass 4 (CRITICAL RACE: start accepted + reply lost + H clicks Turn off + durable retry):
+        // Explicit re-enable consumes & persists `pendingActivate = false` BEFORE sending `activate: true`.
+        // Journal accepts `scan/start(activate: true)` and clears old tombstone, but the reply is LOST (`.transient`).
+        // H then clicks Turn off again BEFORE retry -> retry MUST send `activate: false` and NOT resurrect the tombstone!
+        var lostReplyReenable = try XCTUnwrap(restartedHost.persistedState)
+        lostReplyReenable.requestExplicitReenable()
+        lostReplyReenable.needsWalkBeforeFullScan = false
+        restartedHost.persistedState = lostReplyReenable
+        journal.dropNextScanStartReply = true
+
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: restartedHost, transport: transport)
-        XCTAssertEqual(transport.scanStartRequests.count, startsBeforeSteadyOff)
-        XCTAssertTrue(journal.isTurnedOff())
+        XCTAssertEqual(transport.scanStartRequests.last?.activate, true, "First attempt of explicit re-enable sends activate: true")
+        XCTAssertEqual(restartedHost.persistedState?.pendingActivate, false, "pendingActivate MUST already be persisted false before send so lost-reply retry cannot resurrect")
+        XCTAssertFalse(journal.isTurnedOff(), "Journal accepted the first scan/start before the reply was lost")
+
+        // H turns off AGAIN before the client's durable retry runs (even across a restart from disk!).
+        journal.hTurnOff()
+        let afterLostReplyData = try XCTUnwrap(restartedHost.persistedState).toJSONData()
+        let afterLostReplyHost = MockRunnerHost(policy: policy, state: FolderPhotoSyncState.fromJSONData(afterLostReplyData))
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: afterLostReplyHost, transport: transport)
+        XCTAssertEqual(transport.scanStartRequests.last?.activate, false, "Lost-reply retry MUST send activate: false")
+        XCTAssertTrue(journal.isTurnedOff(), "Lost-reply retry MUST NOT resurrect a tombstone created by H after start was accepted")
+        XCTAssertEqual(afterLostReplyHost.persistedState?.lastStatus?.state, "off")
         XCTAssertEqual(transport.uploadCount, 0)
+        XCTAssertEqual(transport.wantedFetchCount, 0)
 
-        // Pass 5 (normal explicit device re-enable): sends `activate: true`, deletes tombstone, completes
-        // full scan, clears `pendingActivate`, and resumes pixel delivery.
-        var reenabled = try XCTUnwrap(restartedHost.persistedState)
-        reenabled.requestExplicitReenable()
-        reenabled.needsWalkBeforeFullScan = false
-        restartedHost.persistedState = reenabled
-        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: restartedHost, transport: transport)
-        XCTAssertEqual(transport.scanStartRequests.last?.activate, true, "Explicit device re-enable must send activate: true")
-        XCTAssertFalse(journal.isTurnedOff(), "Explicit device re-enable must clear journal tombstone")
-        XCTAssertEqual(restartedHost.persistedState?.pendingActivate, false)
-        XCTAssertEqual(restartedHost.persistedState?.scanCompleted, true)
-        XCTAssertEqual(transport.uploadCount, 1, "Explicit device re-enable must resume pixel delivery")
+        // Pass 5 (start accepted + reply lost + H does NOT turn off + retry):
+        // Explicit re-enable sends `activate: true` -> journal clears tombstone -> reply lost -> retry sends
+        // `activate: false` -> succeeds cleanly because tombstone is already gone, and resumes pixel delivery!
+        var normalReenable = try XCTUnwrap(afterLostReplyHost.persistedState)
+        normalReenable.requestExplicitReenable()
+        normalReenable.needsWalkBeforeFullScan = false
+        afterLostReplyHost.persistedState = normalReenable
+        journal.dropNextScanStartReply = true
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: afterLostReplyHost, transport: transport)
+        XCTAssertEqual(transport.scanStartRequests.last?.activate, true)
+        XCTAssertEqual(afterLostReplyHost.persistedState?.pendingActivate, false)
+        XCTAssertFalse(journal.isTurnedOff())
 
-        // Verify pre-0.2.8 persisted JSON without `pending_activate` migrates safely.
+        // Retry after lost reply with H NOT turning off completes with `activate: false` and resumes delivery.
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: afterLostReplyHost, transport: transport)
+        XCTAssertEqual(transport.scanStartRequests.last?.activate, false)
+        XCTAssertFalse(journal.isTurnedOff())
+        XCTAssertEqual(afterLostReplyHost.persistedState?.scanCompleted, true)
+        XCTAssertEqual(transport.uploadCount, 1, "Explicit device re-enable must resume pixel delivery even after a lost scan/start reply")
+
+        // Verify pre-0.2.9 persisted JSON without `pending_activate` (BOTH active and legacy incomplete scans)
+        // NEVER sets `pendingActivate = true`.
         let legacyRescanJSON = Data("""
         {"schema":1,"scan_completed":true,"needs_full_scan":true,"items":{}}
         """.utf8)
         let legacyRescan = FolderPhotoSyncState.fromJSONData(legacyRescanJSON)
-        XCTAssertEqual(legacyRescan.pendingActivate, false, "Pre-0.2.8 active folder rescan must default pendingActivate=false")
+        XCTAssertEqual(legacyRescan.pendingActivate, false, "Pre-0.2.9 active folder rescan must default pendingActivate=false")
 
-        let legacyInitialJSON = Data("""
+        let legacyIncompleteJSON = Data("""
         {"schema":1,"scan_completed":false,"needs_full_scan":true,"items":{}}
         """.utf8)
-        let legacyInitial = FolderPhotoSyncState.fromJSONData(legacyInitialJSON)
-        XCTAssertEqual(legacyInitial.pendingActivate, true, "Pre-0.2.8 incomplete initial setup must default pendingActivate=true")
+        let legacyIncomplete = FolderPhotoSyncState.fromJSONData(legacyIncompleteJSON)
+        XCTAssertEqual(legacyIncomplete.pendingActivate, false, "Legacy incomplete scan must NOT set pendingActivate=true")
+    }
+
+    func testRetainedWantedLeaseNotPreparedOrSentWhenJournalFolderPausedThenResumes() async throws {
+        let ready = self.readyState()
+        let initialState = ready.0
+        let cid = ready.1
+        let col = PhotoCollectionRef.folder(deviceCID: "cid-1", folderID: "f-1")
+        let lease = PhotoWantedContractItem(
+            candidateID: cid,
+            capturedAt: "2026-07-14T10:00:00Z",
+            reasonKind: "initial_range",
+            deliveryMode: "preview_512",
+            maxEdge: 512,
+            maxBytes: 262_144,
+            selectionRevision: "s-1",
+            wantedRevision: "w-pause-1",
+            canReportGone: true
+        )
+
+        let policy = FolderPhotoLivePolicy(
+            folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host = MockRunnerHost(policy: policy, state: initialState)
+        let transport = MockRunnerTransport(folderID: "f-1", candidateID: cid)
+
+        // Pass 1: /wanted leases item A, upload hits transient network failure -> lease is RETAINED in pendingWanted.
+        transport.wantedResponder = { _, _ in
+            .ok(FolderPhotoWantedResponse(collection: col, paused: false, wanted: [lease]))
+        }
+        transport.uploadResponder = { _ in .transient }
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(host.prepareCalls, 1)
+        XCTAssertEqual(transport.uploadCount, 1)
+        XCTAssertEqual(host.persistedState?.pendingWanted[cid]?.item.wantedRevision, "w-pause-1", "Transient upload must retain lease in pendingWanted")
+
+        // Pass 2 (race: H pauses folder AFTER fetchStatus returns "on", so /wanted returns paused:true, wanted:[]):
+        // Must NOT prepare, read, or send the retained lease, and MUST keep it in pendingWanted for resume!
+        transport.statusResponder = { _ in
+            .ok(FolderPhotoStatusResponse(
+                ok: true,
+                status: PhotoCollectionStatus(collection: col, state: "on", substate: "steady", upgradeState: .sharedPhotoPathActive)
+            ))
+        }
+        transport.wantedResponder = { _, _ in
+            .ok(FolderPhotoWantedResponse(collection: col, backpressured: false, paused: true, wanted: []))
+        }
+        transport.uploadResponder = { meta in
+            .ack(PhotoPixelReceiptAck(collection: meta.collection, candidateID: meta.assetID, wantedRevision: meta.wantedRevision, clientClass: .delivered, receiptID: "rcpt-resumed"))
+        }
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(host.prepareCalls, 1, "Folder pause on /wanted (paused:true, wanted:[]) must NOT prepare/read retained lease")
+        XCTAssertEqual(transport.uploadCount, 1, "Folder pause on /wanted must NOT send retained lease")
+        XCTAssertEqual(host.persistedState?.pendingWanted[cid]?.item.wantedRevision, "w-pause-1", "Retained lease must be kept for resume")
+
+        // Pass 3 (steady paused: fetchStatus itself returns state:"paused"):
+        // Still zero prepare/read/send, and retained lease stays preserved for resume.
+        transport.statusResponder = { _ in
+            .ok(FolderPhotoStatusResponse(
+                ok: true,
+                status: PhotoCollectionStatus(collection: col, state: "paused", substate: "paused", upgradeState: .sharedPhotoPathActive)
+            ))
+        }
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(host.prepareCalls, 1, "Journal status state=paused must NOT prepare/read retained lease")
+        XCTAssertEqual(transport.uploadCount, 1, "Journal status state=paused must NOT send retained lease")
+        XCTAssertEqual(host.persistedState?.pendingWanted[cid]?.item.wantedRevision, "w-pause-1")
+
+        // Pass 4 (H resumes folder: status:"on", /wanted returns paused:false, wanted:[] — lease still retained locally):
+        // Retained lease now prepares, uploads, and settles cleanly on bound ACK!
+        transport.statusResponder = { _ in
+            .ok(FolderPhotoStatusResponse(
+                ok: true,
+                status: PhotoCollectionStatus(collection: col, state: "on", substate: "steady", upgradeState: .sharedPhotoPathActive)
+            ))
+        }
+        transport.wantedResponder = { _, _ in
+            .ok(FolderPhotoWantedResponse(collection: col, backpressured: false, paused: false, wanted: []))
+        }
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(host.prepareCalls, 2, "Resumed folder must prepare retained lease")
+        XCTAssertEqual(transport.uploadCount, 2, "Resumed folder must upload retained lease")
+        XCTAssertTrue(host.persistedState?.pendingWanted.isEmpty ?? false, "Resumed retained lease must settle on bound ACK")
+    }
+
+    func testSetupFieldsSentAtMostOnceAcrossScanStartAndConfigure() async throws {
+        // Case A: Default initial setup (no dirty flags) seeds displayName, interpretation, facet ONCE
+        // in scan/start, omits keep_originals, emits ZERO configures, and omits all setup fields on repeat rescan.
+        var stateA = FolderPhotoSyncState()
+        stateA.prepareNewFolderSetup()
+        let policyA = FolderPhotoLivePolicy(
+            folderID: "f-setup-a", displayName: "Trips", interpretation: .personalPhotoCollection,
+            keepOriginals: false, facet: "travel", isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let hostA = MockRunnerHost(policy: policyA, state: stateA)
+        let transportA = MockRunnerTransport(folderID: "f-setup-a", candidateID: "c-1")
+        transportA.wantedResponse = FolderPhotoWantedResponse(collection: .folder(deviceCID: "cid-1", folderID: "f-setup-a"), wanted: [])
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostA, transport: transportA)
+        XCTAssertEqual(transportA.scanStartRequests.count, 1)
+        XCTAssertEqual(transportA.configureRequests.count, 0)
+        XCTAssertEqual(transportA.scanStartRequests[0].displayName, "Trips")
+        XCTAssertEqual(transportA.scanStartRequests[0].interpretation, .personalPhotoCollection)
+        XCTAssertNil(transportA.scanStartRequests[0].keepOriginals)
+        XCTAssertEqual(transportA.scanStartRequests[0].facet, "travel")
+        XCTAssertEqual(hostA.persistedState?.initialSetupSent, true)
+
+        // Repeat rescan (e.g. scanOlderPhotoHistory or 409 scan_restart) omits ALL setup fields!
+        var rescanA = try XCTUnwrap(hostA.persistedState)
+        rescanA.handleScanRestart()
+        hostA.persistedState = rescanA
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostA, transport: transportA)
+        XCTAssertEqual(transportA.scanStartRequests.count, 2)
+        XCTAssertNil(transportA.scanStartRequests[1].displayName)
+        XCTAssertNil(transportA.scanStartRequests[1].interpretation)
+        XCTAssertNil(transportA.scanStartRequests[1].keepOriginals)
+        XCTAssertNil(transportA.scanStartRequests[1].facet, "Repeat rescan must NOT resend facet (which would overwrite H facet)")
+        XCTAssertEqual(transportA.configureRequests.count, 0)
+
+        // Case B: User explicitly edits interpretation, keep_originals, and facet during setup ->
+        // each field is sent ONCE across scan/start + configure (in configure only, never duplicated in scan/start!).
+        var stateB = FolderPhotoSyncState()
+        stateB.prepareNewFolderSetup()
+        stateB.markInterpretationDirty()
+        stateB.markKeepOriginalsDirty()
+        stateB.markFacetDirty()
+        let policyB = FolderPhotoLivePolicy(
+            folderID: "f-setup-b", displayName: "Archive", interpretation: .personalPhotoCollection,
+            keepOriginals: true, facet: "family", isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 2
+        )
+        let hostB = MockRunnerHost(policy: policyB, state: stateB)
+        let transportB = MockRunnerTransport(folderID: "f-setup-b", candidateID: "c-2")
+        transportB.wantedResponse = FolderPhotoWantedResponse(collection: .folder(deviceCID: "cid-1", folderID: "f-setup-b"), wanted: [])
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostB, transport: transportB)
+        XCTAssertEqual(transportB.scanStartRequests.count, 1)
+        XCTAssertEqual(transportB.configureRequests.count, 1)
+        let sB = transportB.scanStartRequests[0]
+        let cB = transportB.configureRequests[0]
+        XCTAssertEqual((sB.interpretation != nil ? 1 : 0) + (cB.interpretation != nil ? 1 : 0), 1)
+        XCTAssertEqual((sB.keepOriginals != nil ? 1 : 0) + (cB.keepOriginals != nil ? 1 : 0), 1)
+        XCTAssertEqual((sB.facet != nil ? 1 : 0) + (cB.facet != nil ? 1 : 0), 1)
+        XCTAssertEqual((sB.displayName != nil ? 1 : 0) + (cB.displayName != nil ? 1 : 0), 1)
+        XCTAssertNil(cB.paused)
+        XCTAssertEqual(cB.interpretation, .personalPhotoCollection)
+        XCTAssertEqual(cB.keepOriginals, true)
+        XCTAssertEqual(cB.facet, "family")
     }
 }

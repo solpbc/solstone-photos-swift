@@ -379,6 +379,10 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     /// interrupted-scan retries, or worker restarts (`activate: false`, preserving any journal
     /// `turn_off` tombstone).
     public var pendingActivate: Bool
+    /// Persisted flag recording whether initial setup fields (`interpretation`, `facet`, `display_name`)
+    /// have already been seeded via `scan/start`, so setup fields are sent at most once across
+    /// `scan/start + configure` and never overwrite journal-saved settings on repeat rescans.
+    public var initialSetupSent: Bool
     /// Persisted gate set by `scanOlderPhotoHistory()` and cleared ONLY after a complete walk
     /// populates `items` with formerly held-out files. Prevents any sync tick or incomplete walk
     /// from finishing a full scan without older files and leaking them into `scan/changes`.
@@ -449,6 +453,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         case scanCompleted = "scan_completed"
         case needsFullScan = "needs_full_scan"
         case pendingActivate = "pending_activate"
+        case initialSetupSent = "initial_setup_sent"
         case needsWalkBeforeFullScan = "needs_walk_before_full_scan"
         case bootstrapZeroScanPending = "bootstrap_zero_scan_pending"
         case olderPhotoHistoryScanRequested = "older_photo_history_scan_requested"
@@ -478,7 +483,8 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.preOptInExcluded = []
         self.scanCompleted = false
         self.needsFullScan = true
-        self.pendingActivate = true
+        self.pendingActivate = false
+        self.initialSetupSent = false
         self.needsWalkBeforeFullScan = false
         self.bootstrapZeroScanPending = false
         self.olderPhotoHistoryScanRequested = false
@@ -511,10 +517,11 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         let decodedScanCompleted = try c.decodeIfPresent(Bool.self, forKey: .scanCompleted) ?? false
         self.scanCompleted = decodedScanCompleted
         self.needsFullScan = try c.decodeIfPresent(Bool.self, forKey: .needsFullScan) ?? true
-        // Pre-0.2.8 persisted state without `pending_activate` defaults to `!scanCompleted` so an
-        // already-active folder retrying or restarting a routine rescan sends `activate: false`
-        // and never deletes a journal `turn_off` tombstone.
-        self.pendingActivate = try c.decodeIfPresent(Bool.self, forKey: .pendingActivate) ?? !decodedScanCompleted
+        // Pre-0.2.9 persisted state without `pending_activate` (including legacy incomplete scans)
+        // ALWAYS defaults to `false`: `activate: false` succeeds for new collections and preserves
+        // any journal `turn_off` tombstone until an explicit owner re-enable in the app.
+        self.pendingActivate = try c.decodeIfPresent(Bool.self, forKey: .pendingActivate) ?? false
+        self.initialSetupSent = try c.decodeIfPresent(Bool.self, forKey: .initialSetupSent) ?? decodedScanCompleted
         self.needsWalkBeforeFullScan = try c.decodeIfPresent(Bool.self, forKey: .needsWalkBeforeFullScan) ?? false
         self.bootstrapZeroScanPending = try c.decodeIfPresent(Bool.self, forKey: .bootstrapZeroScanPending) ?? false
         self.olderPhotoHistoryScanRequested = try c.decodeIfPresent(Bool.self, forKey: .olderPhotoHistoryScanRequested)
@@ -597,7 +604,8 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.bootstrapZeroScanPending = false
         self.olderPhotoHistoryScanRequested = false
         self.needsFullScan = true
-        self.pendingActivate = true
+        self.pendingActivate = false
+        self.initialSetupSent = false
         self.needsWalkBeforeFullScan = false
         self.lastStatus = nil
         self.clearDirtyConfigFields()
@@ -612,15 +620,17 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     /// `409 photos_scan_restart`, or worker retries/restarts.
     public mutating func requestExplicitReenable() {
         self.pendingActivate = true
+        self.initialSetupSent = false
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = true
         self.lastStatus = nil
     }
 
-    /// Marks the next full scan as an explicit owner-initiated activation (e.g. confirming a
-    /// returning folder setup on the device) without forcing an extra walk if one is not needed.
+    /// Marks the next full scan as an explicit owner-initiated activation (e.g. toggling photo
+    /// selection back on for a configured folder) without forcing an extra walk if one is not needed.
     public mutating func markExplicitActivation() {
         self.pendingActivate = true
+        self.initialSetupSent = false
         self.lastStatus = nil
     }
 
@@ -661,7 +671,8 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.pendingWanted.removeAll()
         self.scanCompleted = false
         self.needsFullScan = true
-        self.pendingActivate = true
+        self.pendingActivate = false
+        self.initialSetupSent = false
         self.needsWalkBeforeFullScan = false
         self.bootstrapZeroScanPending = true
         self.olderPhotoHistoryScanRequested = false
@@ -766,6 +777,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     /// cannot later delete a journal `turn_off` tombstone.
     public mutating func markScanStarted(collection: PhotoCollectionRef, activated: Bool) {
         self.hydrateCollection(collection)
+        self.initialSetupSent = true
         if activated {
             self.pendingActivate = false
         }
@@ -1207,24 +1219,26 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         }
 
         let total = UInt64(candidates.count)
-        // Never send `keep_originals` on `scan/start`: the journal's `folder_scan_start` overwrites
-        // `state.keep_originals` whenever `Some(...)`, so sending it here would clobber H-confirmed
-        // `keep_originals` during late bootstrap, retry, rescan, or restart. New collections default
-        // `keep_originals` to `false`, and an explicit local toggle sets `keepOriginalsDirty` for
-        // `POST .../configure`. (`interpretation` is already conditional on `state.interpretation.is_none()`
-        // in the journal, so passing it on `scan/start` seeds initial setup without overwriting H.)
+        // Seed initial setup fields at most once across `scan/start + configure`:
+        // - `keep_originals` is ALWAYS `nil` on `scan/start` (new collections default `false`;
+        //   explicit local toggles serialize ONCE via `configure` when `keepOriginalsDirty == true`).
+        // - `interpretation`, `facet`, and `display_name` seed ONCE on the initial `scan/start`
+        //   iff not already dirtied for `configure` (`!initialSetupSent && !*Dirty`), and are
+        //   omitted on every repeat rescan/retry/restart (`initialSetupSent == true`) so they
+        //   never duplicate `configure` or overwrite settings saved in the journal dashboard.
+        let seedInitial = !self.initialSetupSent
         let start = FolderPhotoScanStartRequest(
             folderID: folderID,
             scanID: scanID,
             activate: self.pendingActivate,
-            displayName: displayName,
+            displayName: (seedInitial && !self.displayNameDirty) ? displayName : nil,
             deviceName: deviceName,
             deviceKind: deviceKind,
             accessState: "authorized",
             totalItems: total,
-            interpretation: interpretation,
+            interpretation: (seedInitial && !self.interpretationDirty) ? interpretation : nil,
             keepOriginals: nil,
-            facet: facet,
+            facet: (seedInitial && !self.facetDirty) ? facet : nil,
             recognizedExport: self.recognizedExport
         )
 
@@ -1275,6 +1289,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.scanCompleted = true
         self.needsFullScan = false
         self.pendingActivate = false
+        self.initialSetupSent = true
         self.bootstrapZeroScanPending = false
         if self.pendingInitialRange == nil && self.pendingRange == nil && self.pendingWidenRange == nil {
             for key in Array(self.items.keys) {
