@@ -205,6 +205,78 @@ public nonisolated enum FolderPhotoSyncRunner {
         // skip routine scans/configures/changes and only refresh status (read-only on tombstone).
         let turnedOffInactive = state.lastStatus?.state == "off" && !state.pendingActivate
         if !turnedOffInactive && state.canRunFullScan {
+            // 2a. If a previous initial `scan/start` durably spent `initialSetupSent` before hitting
+            //     the wire and never received a reply (`initialSeedUnconfirmed && !scanCompleted`),
+            //     probe read-only `/photos/status`:
+            //     - `state == "ready_to_set_up" && substate == "never_set_up" && interpretation == nil`
+            //       proves the initial request never reached the journal -> re-arm `initialSetupSent = false`
+            //       so initial metadata (`keep_originals`, `facet`, `interpretation`, `display_name`) is seeded.
+            //     - Any other status proves the collection already exists (or is turned off) -> confirm
+            //       `initialSeedUnconfirmed = false` and omit ALL initial fields on retry so newer Sources
+            //       settings can never be overwritten even on 15.9 journals.
+            if state.initialSetupSent && state.initialSeedUnconfirmed && !state.scanCompleted {
+                switch await transport.fetchStatus(folderID: folderID) {
+                case .ok(let probeResp):
+                    guard let afterProbe = await host.livePolicy(), afterProbe.canSyncMetadata else { return }
+                    state.hydrateStatus(probeResp.status)
+                    if probeResp.status.state == "off" && !state.pendingActivate {
+                        state.initialSeedUnconfirmed = false
+                        guard await Self.mergeConcurrentMutations(
+                            into: &state,
+                            currentPolicy: afterProbe,
+                            seenConfigGeneration: &seenConfigGeneration,
+                            seenOlderScanRequested: &seenOlderScanRequested,
+                            seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                            host: host
+                        ) else { return }
+                        _ = await host.commitState(state, status: probeResp.status)
+                        return
+                    }
+                    let neverSetUp = probeResp.status.state == "ready_to_set_up"
+                        && probeResp.status.substate == "never_set_up"
+                        && probeResp.status.interpretation == nil
+                    if neverSetUp {
+                        state.initialSetupSent = false
+                    } else {
+                        state.initialSeedUnconfirmed = false
+                        guard await Self.mergeConcurrentMutations(
+                            into: &state,
+                            currentPolicy: afterProbe,
+                            seenConfigGeneration: &seenConfigGeneration,
+                            seenOlderScanRequested: &seenOlderScanRequested,
+                            seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                            host: host
+                        ) else { return }
+                        guard await host.commitState(state, status: probeResp.status) else { return }
+                    }
+                case .disabled:
+                    await host.markFolderPhotosDisabled(); return
+                case .scanRestart:
+                    await Self.handleScanRestart(
+                        state: &state,
+                        seenConfigGeneration: &seenConfigGeneration,
+                        seenOlderScanRequested: &seenOlderScanRequested,
+                        seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                        host: host
+                    ); return
+                case .busy(let seconds):
+                    await Self.scheduleBusy(seconds: seconds, host: host); return
+                case .transient:
+                    return
+                case .rejected:
+                    await Self.refreshTurnedOffStatus(
+                        folderID: folderID,
+                        state: &state,
+                        seenConfigGeneration: &seenConfigGeneration,
+                        seenOlderScanRequested: &seenOlderScanRequested,
+                        seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                        host: host,
+                        transport: transport
+                    )
+                    return
+                }
+            }
+
             guard !Task.isCancelled,
                   let scanPolicy = await host.livePolicy(),
                   scanPolicy.canSyncMetadata,
@@ -220,13 +292,25 @@ public nonisolated enum FolderPhotoSyncRunner {
                   )
             else { return }
 
-            // Consume and durably persist `pendingActivate = false` BEFORE sending `scan/start(activate: true)`
-            // (at-most-once activation). If the journal accepts `scan/start`, the reply is lost on the wire,
-            // and the owner then clicks Sources -> Turn off before the worker retries, the retry sends
-            // `activate: false` and cannot resurrect the tombstone; if the owner did NOT turn it off,
-            // `activate: false` still succeeds on retry because the tombstone was already cleared.
-            if full.start.activate && state.pendingActivate {
-                state.pendingActivate = false
+            // 2b. Durably spend BOTH `pendingActivate = false` and initial metadata
+            //     (`initialSetupSent = true`, `initialSeedUnconfirmed = true`) BEFORE `scan/start`
+            //     hits the wire (fail-closed if disk commit fails -> ZERO `scan/start` sent):
+            //     - If the journal accepts `scan/start` and the reply is lost, a retry neither
+            //       resurrects a subsequent H `turn_off` tombstone nor replays initial
+            //       `keep_originals`/`facet`/`interpretation`/`display_name` (even on 15.9).
+            //     - If the request never reached the journal, the next pass recovers initial
+            //       metadata via `/photos/status` returning `substate == "never_set_up"`.
+            let spendingActivate = full.start.activate && state.pendingActivate
+            let spendingInitialSeed = !state.initialSetupSent
+            let sentConfigGen = scanPolicy.configGeneration
+            if spendingActivate || spendingInitialSeed {
+                if spendingActivate {
+                    state.pendingActivate = false
+                }
+                if spendingInitialSeed {
+                    state.initialSetupSent = true
+                    state.initialSeedUnconfirmed = true
+                }
                 guard await Self.mergeConcurrentMutations(
                     into: &state,
                     currentPolicy: scanPolicy,
@@ -236,14 +320,44 @@ public nonisolated enum FolderPhotoSyncRunner {
                     host: host
                 ) else { return }
                 guard await host.commitState(state, status: nil) else { return }
+
+                // Preserve any post-confirm edit that raced between reading `scanPolicy` and
+                // durably persisting `initialSetupSent = true`.
+                if spendingInitialSeed,
+                   let postSpendPolicy = await host.livePolicy(),
+                   postSpendPolicy.canSyncMetadata,
+                   postSpendPolicy.configGeneration != sentConfigGen
+                {
+                    if postSpendPolicy.keepOriginals != scanPolicy.keepOriginals {
+                        state.markKeepOriginalsDirty()
+                    }
+                    if postSpendPolicy.facet != scanPolicy.facet {
+                        state.markFacetDirty()
+                    }
+                    if postSpendPolicy.interpretation != scanPolicy.interpretation {
+                        state.markInterpretationDirty()
+                    }
+                    if postSpendPolicy.displayName != scanPolicy.displayName {
+                        state.markDisplayNameDirty()
+                    }
+                    guard await Self.mergeConcurrentMutations(
+                        into: &state,
+                        currentPolicy: postSpendPolicy,
+                        seenConfigGeneration: &seenConfigGeneration,
+                        seenOlderScanRequested: &seenOlderScanRequested,
+                        seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                        host: host
+                    ) else { return }
+                    guard await host.commitState(state, status: nil) else { return }
+                }
             }
 
             switch await transport.postScanStart(full.start) {
             case .ok(let startResp):
                 guard let afterStart = await host.livePolicy(), afterStart.canSyncMetadata else { return }
-                let seededSetup = !state.initialSetupSent
+                let wasUnconfirmed = state.initialSeedUnconfirmed || !state.initialSetupSent
                 state.markScanStarted(collection: startResp.collection, activated: full.start.activate)
-                if seededSetup {
+                if wasUnconfirmed {
                     guard await Self.mergeConcurrentMutations(
                         into: &state,
                         currentPolicy: afterStart,

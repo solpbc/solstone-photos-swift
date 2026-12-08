@@ -379,10 +379,15 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     /// interrupted-scan retries, or worker restarts (`activate: false`, preserving any journal
     /// `turn_off` tombstone).
     public var pendingActivate: Bool
-    /// Persisted flag recording whether initial setup fields (`interpretation`, `facet`, `display_name`)
-    /// have already been seeded via `scan/start`, so setup fields are sent at most once across
-    /// `scan/start + configure` and never overwrite journal-saved settings on repeat rescans.
+    /// Persisted flag recording whether initial setup fields (`keep_originals`, `interpretation`,
+    /// `facet`, `display_name`) have already been spent for `scan/start`, so setup fields are sent
+    /// at most once and never overwrite journal-saved settings on retries or repeat rescans.
     public var initialSetupSent: Bool
+    /// Persisted companion flag set `true` alongside `initialSetupSent = true` BEFORE the initial
+    /// `scan/start` hits the wire, and cleared once `scan/start` returns `.ok` or a read-only
+    /// `/photos/status` probe settles whether the request reached the journal (`never_set_up`
+    /// re-arms initial seeding; any other status confirms the collection exists and omits initial fields).
+    public var initialSeedUnconfirmed: Bool
     /// Persisted gate set by `scanOlderPhotoHistory()` and cleared ONLY after a complete walk
     /// populates `items` with formerly held-out files. Prevents any sync tick or incomplete walk
     /// from finishing a full scan without older files and leaking them into `scan/changes`.
@@ -454,6 +459,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         case needsFullScan = "needs_full_scan"
         case pendingActivate = "pending_activate"
         case initialSetupSent = "initial_setup_sent"
+        case initialSeedUnconfirmed = "initial_seed_unconfirmed"
         case needsWalkBeforeFullScan = "needs_walk_before_full_scan"
         case bootstrapZeroScanPending = "bootstrap_zero_scan_pending"
         case olderPhotoHistoryScanRequested = "older_photo_history_scan_requested"
@@ -485,6 +491,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsFullScan = true
         self.pendingActivate = false
         self.initialSetupSent = false
+        self.initialSeedUnconfirmed = false
         self.needsWalkBeforeFullScan = false
         self.bootstrapZeroScanPending = false
         self.olderPhotoHistoryScanRequested = false
@@ -522,6 +529,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         // any journal `turn_off` tombstone until an explicit owner re-enable in the app.
         self.pendingActivate = try c.decodeIfPresent(Bool.self, forKey: .pendingActivate) ?? false
         self.initialSetupSent = try c.decodeIfPresent(Bool.self, forKey: .initialSetupSent) ?? decodedScanCompleted
+        self.initialSeedUnconfirmed = try c.decodeIfPresent(Bool.self, forKey: .initialSeedUnconfirmed) ?? false
         self.needsWalkBeforeFullScan = try c.decodeIfPresent(Bool.self, forKey: .needsWalkBeforeFullScan) ?? false
         self.bootstrapZeroScanPending = try c.decodeIfPresent(Bool.self, forKey: .bootstrapZeroScanPending) ?? false
         self.olderPhotoHistoryScanRequested = try c.decodeIfPresent(Bool.self, forKey: .olderPhotoHistoryScanRequested)
@@ -606,6 +614,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsFullScan = true
         self.pendingActivate = false
         self.initialSetupSent = false
+        self.initialSeedUnconfirmed = false
         self.needsWalkBeforeFullScan = false
         self.lastStatus = nil
         self.clearDirtyConfigFields()
@@ -621,6 +630,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     public mutating func requestExplicitReenable() {
         self.pendingActivate = true
         self.initialSetupSent = false
+        self.initialSeedUnconfirmed = false
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = true
         self.lastStatus = nil
@@ -631,6 +641,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     public mutating func markExplicitActivation() {
         self.pendingActivate = true
         self.initialSetupSent = false
+        self.initialSeedUnconfirmed = false
         self.lastStatus = nil
     }
 
@@ -639,6 +650,38 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     public mutating func markPausedDirty() { self.pausedDirty = true }
     public mutating func markFacetDirty() { self.facetDirty = true }
     public mutating func markDisplayNameDirty() { self.displayNameDirty = true }
+
+    /// Marks `interpretation` dirty for explicit `configure` ONLY after initial setup metadata has
+    /// been spent (`initialSetupSent || scanCompleted`); pre-setup choices travel on initial `scan/start`.
+    public mutating func markPostSetupInterpretationDirty() {
+        if self.initialSetupSent || self.scanCompleted {
+            self.interpretationDirty = true
+        }
+    }
+
+    /// Marks `keep_originals` dirty for explicit `configure` ONLY after initial setup metadata has
+    /// been spent (`initialSetupSent || scanCompleted`); pre-setup choices travel on initial `scan/start`.
+    public mutating func markPostSetupKeepOriginalsDirty() {
+        if self.initialSetupSent || self.scanCompleted {
+            self.keepOriginalsDirty = true
+        }
+    }
+
+    /// Marks `facet` dirty for explicit `configure` ONLY after initial setup metadata has been spent
+    /// (`initialSetupSent || scanCompleted`); pre-setup choices travel on initial `scan/start`.
+    public mutating func markPostSetupFacetDirty() {
+        if self.initialSetupSent || self.scanCompleted {
+            self.facetDirty = true
+        }
+    }
+
+    /// Marks `display_name` dirty for explicit `configure` ONLY after initial setup metadata has been
+    /// spent (`initialSetupSent || scanCompleted`); pre-setup choices travel on initial `scan/start`.
+    public mutating func markPostSetupDisplayNameDirty() {
+        if self.initialSetupSent || self.scanCompleted {
+            self.displayNameDirty = true
+        }
+    }
 
     public mutating func clearDirtyConfigFields() {
         self.interpretationDirty = false
@@ -673,6 +716,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsFullScan = true
         self.pendingActivate = false
         self.initialSetupSent = false
+        self.initialSeedUnconfirmed = false
         self.needsWalkBeforeFullScan = false
         self.bootstrapZeroScanPending = true
         self.olderPhotoHistoryScanRequested = false
@@ -741,6 +785,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.scanCompleted = false
         self.needsFullScan = true
         self.pendingActivate = false
+        self.initialSeedUnconfirmed = false
         self.needsWalkBeforeFullScan = false
         self.olderPhotoHistoryScanRequested = false
         self.pendingRemovedIDs.removeAll()
@@ -764,6 +809,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.scanCompleted = false
         self.needsFullScan = true
         self.pendingActivate = false
+        self.initialSeedUnconfirmed = false
         self.pendingWanted.removeAll()
         for key in Array(self.items.keys) {
             self.items[key]?.syncedRevision = nil
@@ -778,6 +824,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     public mutating func markScanStarted(collection: PhotoCollectionRef, activated: Bool) {
         self.hydrateCollection(collection)
         self.initialSetupSent = true
+        self.initialSeedUnconfirmed = false
         if activated {
             self.pendingActivate = false
         }
@@ -1219,13 +1266,14 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         }
 
         let total = UInt64(candidates.count)
-        // Seed initial setup fields at most once across `scan/start + configure`:
-        // - `keep_originals` is ALWAYS `nil` on `scan/start` (new collections default `false`;
-        //   explicit local toggles serialize ONCE via `configure` when `keepOriginalsDirty == true`).
-        // - `interpretation`, `facet`, and `display_name` seed ONCE on the initial `scan/start`
-        //   iff not already dirtied for `configure` (`!initialSetupSent && !*Dirty`), and are
-        //   omitted on every repeat rescan/retry/restart (`initialSetupSent == true`) so they
-        //   never duplicate `configure` or overwrite settings saved in the journal dashboard.
+        // Seed initial setup fields strictly ONCE on the initial `scan/start` (`!initialSetupSent`),
+        // durably spent before the request hits the wire:
+        // - Nondefault `keep_originals == true` seeds on initial `scan/start` (omitted when `false` so
+        //   fresh collections default `false` without ever overwriting an existing journal's `true`).
+        // - `interpretation`, `facet`, and `display_name` seed ONCE on the initial `scan/start` iff
+        //   not already dirtied for post-setup `configure`, and are omitted on EVERY subsequent start,
+        //   retry, or rescan (`initialSetupSent == true`) so newer Sources settings are never overwritten
+        //   even on older 15.9 journals.
         let seedInitial = !self.initialSetupSent
         let start = FolderPhotoScanStartRequest(
             folderID: folderID,
@@ -1237,7 +1285,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
             accessState: "authorized",
             totalItems: total,
             interpretation: (seedInitial && !self.interpretationDirty) ? interpretation : nil,
-            keepOriginals: nil,
+            keepOriginals: (seedInitial && !self.keepOriginalsDirty && keepOriginals) ? true : nil,
             facet: (seedInitial && !self.facetDirty) ? facet : nil,
             recognizedExport: self.recognizedExport
         )
@@ -1290,6 +1338,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsFullScan = false
         self.pendingActivate = false
         self.initialSetupSent = true
+        self.initialSeedUnconfirmed = false
         self.bootstrapZeroScanPending = false
         if self.pendingInitialRange == nil && self.pendingRange == nil && self.pendingWidenRange == nil {
             for key in Array(self.items.keys) {

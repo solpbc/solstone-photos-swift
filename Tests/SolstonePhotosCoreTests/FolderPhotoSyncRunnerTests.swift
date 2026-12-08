@@ -12,6 +12,7 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         var policy: FolderPhotoLivePolicy?
         var persistedState: FolderPhotoSyncState?
         var commitCount = 0
+        var failCommits = false
         var prepareCalls = 0
         var releaseCalls: [String] = []
         var disabledMarked = false
@@ -37,7 +38,7 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
 
         func commitState(_ state: FolderPhotoSyncState, status: PhotoCollectionStatus?) async -> Bool {
             self.lock.withLock {
-                guard self.policy?.canSyncMetadata == true, self.persistedState != nil else {
+                guard !self.failCommits, self.policy?.canSyncMetadata == true, self.persistedState != nil else {
                     return false
                 }
                 var updated = state
@@ -1115,10 +1116,11 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
 
         // H turns off AGAIN before the client's durable retry runs (even across a restart from disk!).
         journal.hTurnOff()
+        let startsBeforePass4Retry = transport.scanStartRequests.count
         let afterLostReplyData = try XCTUnwrap(restartedHost.persistedState).toJSONData()
         let afterLostReplyHost = MockRunnerHost(policy: policy, state: FolderPhotoSyncState.fromJSONData(afterLostReplyData))
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: afterLostReplyHost, transport: transport)
-        XCTAssertEqual(transport.scanStartRequests.last?.activate, false, "Lost-reply retry MUST send activate: false")
+        XCTAssertEqual(transport.scanStartRequests.count, startsBeforePass4Retry, "Lost-reply retry seeing status=off must send 0 scan/start and never resurrect tombstone")
         XCTAssertTrue(journal.isTurnedOff(), "Lost-reply retry MUST NOT resurrect a tombstone created by H after start was accepted")
         XCTAssertEqual(afterLostReplyHost.persistedState?.lastStatus?.state, "off")
         XCTAssertEqual(transport.uploadCount, 0)
@@ -1278,13 +1280,13 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         XCTAssertNil(transportA.scanStartRequests[1].facet, "Repeat rescan must NOT resend facet (which would overwrite H facet)")
         XCTAssertEqual(transportA.configureRequests.count, 0)
 
-        // Case B: User explicitly edits interpretation, keep_originals, and facet during setup ->
-        // each field is sent ONCE across scan/start + configure (in configure only, never duplicated in scan/start!).
+        // Case B: Nondefault initial choices set BEFORE first scan (`markPostSetup*Dirty()` is a no-op
+        // while `!initialSetupSent`) travel strictly ONCE in initial `scan/start` with ZERO `configure`!
         var stateB = FolderPhotoSyncState()
         stateB.prepareNewFolderSetup()
-        stateB.markInterpretationDirty()
-        stateB.markKeepOriginalsDirty()
-        stateB.markFacetDirty()
+        stateB.markPostSetupInterpretationDirty()
+        stateB.markPostSetupKeepOriginalsDirty()
+        stateB.markPostSetupFacetDirty()
         let policyB = FolderPhotoLivePolicy(
             folderID: "f-setup-b", displayName: "Archive", interpretation: .personalPhotoCollection,
             keepOriginals: true, facet: "family", isPaused: false,
@@ -1296,16 +1298,255 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
 
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostB, transport: transportB)
         XCTAssertEqual(transportB.scanStartRequests.count, 1)
-        XCTAssertEqual(transportB.configureRequests.count, 1)
+        XCTAssertEqual(transportB.configureRequests.count, 0, "Nondefault initial choices must travel on initial scan/start, not automatic configure")
         let sB = transportB.scanStartRequests[0]
-        let cB = transportB.configureRequests[0]
-        XCTAssertEqual((sB.interpretation != nil ? 1 : 0) + (cB.interpretation != nil ? 1 : 0), 1)
-        XCTAssertEqual((sB.keepOriginals != nil ? 1 : 0) + (cB.keepOriginals != nil ? 1 : 0), 1)
-        XCTAssertEqual((sB.facet != nil ? 1 : 0) + (cB.facet != nil ? 1 : 0), 1)
-        XCTAssertEqual((sB.displayName != nil ? 1 : 0) + (cB.displayName != nil ? 1 : 0), 1)
-        XCTAssertNil(cB.paused)
-        XCTAssertEqual(cB.interpretation, .personalPhotoCollection)
-        XCTAssertEqual(cB.keepOriginals, true)
-        XCTAssertEqual(cB.facet, "family")
+        XCTAssertEqual(sB.displayName, "Archive")
+        XCTAssertEqual(sB.interpretation, .personalPhotoCollection)
+        XCTAssertEqual(sB.keepOriginals, true)
+        XCTAssertEqual(sB.facet, "family")
+    }
+
+    func testNondefaultInitialOriginalsAndFacetLostScanStartNeverReplaysOn159RecoversOnNeverSetUpAndKeepsPostConfirmEdits() async throws {
+        // Simulated 15.9-style journal where scan/start applies `keep_originals` and `facet`
+        // unconditionally (proving client-side pre-send spend alone protects H even on 15.9!).
+        final class FakeJournal159: @unchecked Sendable {
+            private let lock = NSLock()
+            var created = false
+            var displayName = "Photos"
+            var interpretation: FolderPhotoInterpretation? = nil
+            var keepOriginals = false
+            var facet: String? = nil
+            var paused = false
+            var chosenRange: String? = nil
+            var dropNextScanStartReply = false
+            var failNextScanStartOffline = false
+            var failNextScanFinish = false
+
+            func applyScanStart(_ req: FolderPhotoScanStartRequest) -> FolderPhotoRouteOutcome<FolderPhotoScanStartResponse> {
+                self.lock.withLock {
+                    if self.failNextScanStartOffline {
+                        self.failNextScanStartOffline = false
+                        return .transient
+                    }
+                    self.created = true
+                    if let n = req.displayName { self.displayName = n }
+                    if self.interpretation == nil, let i = req.interpretation { self.interpretation = i }
+                    // 15.9 unconditional overwrites on scan/start if the client ever replays them!
+                    if let ko = req.keepOriginals { self.keepOriginals = ko }
+                    if let f = req.facet { self.facet = f }
+                    if self.dropNextScanStartReply {
+                        self.dropNextScanStartReply = false
+                        return .transient
+                    }
+                    return .ok(FolderPhotoScanStartResponse(ok: true, collection: .folder(deviceCID: "cid-159", folderID: req.folderID)))
+                }
+            }
+
+            func applyScanFinish(_ req: FolderPhotoScanFinishRequest) -> FolderPhotoRouteOutcome<FolderPhotoScanFinishResponse> {
+                self.lock.withLock {
+                    if self.failNextScanFinish {
+                        self.failNextScanFinish = false
+                        return .transient
+                    }
+                    return .ok(FolderPhotoScanFinishResponse(ok: true, selectionRevision: "s-1", status: self.unlockedStatus(folderID: req.folderID)))
+                }
+            }
+
+            func applyConfigure(_ req: FolderPhotoConfigureRequest) -> FolderPhotoRouteOutcome<PhotoCollectionStatus> {
+                self.lock.withLock {
+                    if let ko = req.keepOriginals { self.keepOriginals = ko }
+                    if let f = req.facet { self.facet = f }
+                    if let i = req.interpretation { self.interpretation = i }
+                    if let p = req.paused { self.paused = p }
+                    if req.initialRange == .newOnly, self.chosenRange == nil { self.chosenRange = "none" }
+                    return .ok(self.unlockedStatus(folderID: req.folderID))
+                }
+            }
+
+            func hEdit(keepOriginals: Bool, facet: String?, interpretation: FolderPhotoInterpretation, paused: Bool, range: String) {
+                self.lock.withLock {
+                    self.keepOriginals = keepOriginals
+                    self.facet = facet
+                    self.interpretation = interpretation
+                    self.paused = paused
+                    self.chosenRange = range
+                }
+            }
+
+            func status(folderID: String) -> PhotoCollectionStatus {
+                self.lock.withLock { self.unlockedStatus(folderID: folderID) }
+            }
+
+            private func unlockedStatus(folderID: String) -> PhotoCollectionStatus {
+                if !self.created {
+                    return PhotoCollectionStatus(
+                        collection: .folder(deviceCID: "cid-159", folderID: folderID),
+                        state: "ready_to_set_up",
+                        substate: "never_set_up",
+                        interpretation: nil,
+                        keepOriginals: false,
+                        upgradeState: .legacyInlineOnly,
+                        counts: PhotoCollectionCounts(),
+                        historyEstimates: [:]
+                    )
+                }
+                return PhotoCollectionStatus(
+                    collection: .folder(deviceCID: "cid-159", folderID: folderID),
+                    state: self.paused ? "paused" : "setting_up",
+                    substate: self.paused ? "paused" : "scanning",
+                    interpretation: self.interpretation,
+                    keepOriginals: self.keepOriginals,
+                    upgradeState: .sharedPhotoPathActive,
+                    counts: PhotoCollectionCounts(),
+                    historyEstimates: self.chosenRange.map { [$0: PhotoCollectionHistoryEstimate(covered: true)] } ?? [:]
+                )
+            }
+        }
+
+        // 1. Nondefault initial `keep_originals=true`, `facet="work"`, `interpretation=.personalPhotoCollection`:
+        //    scan/start accepted by 15.9 journal, reply LOST -> H edits to `keep_originals=false`,
+        //    `facet="family"`, `interpretation=.mixed`, `paused=true`, `range="30d"` -> client restarts
+        //    from disk and retries -> ZERO replay of initial fields; automatic configure sends ONLY `initial_range:"none"`.
+        let j1 = FakeJournal159()
+        j1.dropNextScanStartReply = true
+        var st1 = FolderPhotoSyncState()
+        st1.optInExistingFolder(existing: [(relPath: "old.jpg", inode: FolderPhotoInode(device: 1, inode: 1))])
+        st1.markPostSetupKeepOriginalsDirty()
+        st1.markPostSetupFacetDirty()
+        st1.markPostSetupInterpretationDirty()
+        let pol1 = FolderPhotoLivePolicy(
+            folderID: "f-nondef", displayName: "Studio", interpretation: .personalPhotoCollection,
+            keepOriginals: true, facet: "work", isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host1 = MockRunnerHost(policy: pol1, state: st1)
+        let tr1 = MockRunnerTransport(folderID: "f-nondef", candidateID: "c-1")
+        tr1.scanStartResponder = { j1.applyScanStart($0) }
+        tr1.scanFinishResponder = { j1.applyScanFinish($0) }
+        tr1.configureResponder = { j1.applyConfigure($0) }
+        tr1.statusResponder = { .ok(FolderPhotoStatusResponse(ok: true, status: j1.status(folderID: $0))) }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host1, transport: tr1)
+        XCTAssertEqual(tr1.scanStartRequests.count, 1)
+        XCTAssertEqual(tr1.scanStartRequests[0].keepOriginals, true)
+        XCTAssertEqual(tr1.scanStartRequests[0].facet, "work")
+        XCTAssertEqual(tr1.scanStartRequests[0].interpretation, .personalPhotoCollection)
+        XCTAssertEqual(host1.persistedState?.initialSetupSent, true, "Initial metadata must be durably spent before send")
+        XCTAssertEqual(host1.persistedState?.initialSeedUnconfirmed, true)
+
+        // H changes everything on the 15.9 journal before retry!
+        j1.hEdit(keepOriginals: false, facet: "family", interpretation: .mixed, paused: true, range: "30d")
+
+        // Simulated process restart reloading persisted JSON, then retry pass!
+        let reloaded1 = FolderPhotoSyncState.fromJSONData(try XCTUnwrap(host1.persistedState).toJSONData())
+        XCTAssertTrue(reloaded1.initialSetupSent)
+        XCTAssertTrue(reloaded1.initialSeedUnconfirmed)
+        let host1Retry = MockRunnerHost(policy: pol1, state: reloaded1)
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host1Retry, transport: tr1)
+
+        XCTAssertEqual(tr1.scanStartRequests.count, 2)
+        XCTAssertNil(tr1.scanStartRequests[1].keepOriginals, "Lost-reply retry must omit keep_originals even on 15.9")
+        XCTAssertNil(tr1.scanStartRequests[1].facet, "Lost-reply retry must omit facet even on 15.9")
+        XCTAssertNil(tr1.scanStartRequests[1].interpretation, "Lost-reply retry must omit interpretation")
+        XCTAssertNil(tr1.scanStartRequests[1].displayName, "Lost-reply retry must omit display_name")
+        XCTAssertEqual(tr1.configureRequests.count, 1)
+        let autoCfg = tr1.configureRequests[0]
+        XCTAssertEqual(autoCfg.initialRange, .newOnly)
+        XCTAssertNil(autoCfg.keepOriginals)
+        XCTAssertNil(autoCfg.facet)
+        XCTAssertNil(autoCfg.interpretation)
+        XCTAssertNil(autoCfg.paused)
+        XCTAssertNil(autoCfg.displayName)
+        // Newer Sources (H) settings survived 100% intact on 15.9!
+        XCTAssertEqual(j1.keepOriginals, false)
+        XCTAssertEqual(j1.facet, "family")
+        XCTAssertEqual(j1.interpretation, .mixed)
+        XCTAssertEqual(j1.paused, true)
+        XCTAssertEqual(j1.chosenRange, "30d")
+        XCTAssertEqual(host1Retry.persistedState?.initialSeedUnconfirmed, false)
+
+        // 2. Offline initial scan/start (NEVER reached journal): status returns `never_set_up`,
+        //    re-arms initial seed, and delivers nondefault `keep_originals=true`, `facet="work"`,
+        //    `interpretation=.personalPhotoCollection` cleanly on recovery!
+        let j2 = FakeJournal159()
+        j2.failNextScanStartOffline = true
+        var st2 = FolderPhotoSyncState()
+        st2.prepareNewFolderSetup()
+        let host2 = MockRunnerHost(policy: pol1, state: st2)
+        let tr2 = MockRunnerTransport(folderID: "f-nondef", candidateID: "c-2")
+        tr2.scanStartResponder = { j2.applyScanStart($0) }
+        tr2.scanFinishResponder = { j2.applyScanFinish($0) }
+        tr2.configureResponder = { j2.applyConfigure($0) }
+        tr2.statusResponder = { .ok(FolderPhotoStatusResponse(ok: true, status: j2.status(folderID: $0))) }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host2, transport: tr2)
+        XCTAssertFalse(j2.created, "Offline initial scan/start never reached journal")
+        XCTAssertEqual(host2.persistedState?.initialSetupSent, true)
+        XCTAssertEqual(host2.persistedState?.initialSeedUnconfirmed, true)
+
+        let reloaded2 = FolderPhotoSyncState.fromJSONData(try XCTUnwrap(host2.persistedState).toJSONData())
+        let host2Retry = MockRunnerHost(policy: pol1, state: reloaded2)
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host2Retry, transport: tr2)
+        XCTAssertTrue(j2.created)
+        XCTAssertEqual(j2.keepOriginals, true, "status=never_set_up recovery must re-seed initial keep_originals=true")
+        XCTAssertEqual(j2.facet, "work", "status=never_set_up recovery must re-seed initial facet")
+        XCTAssertEqual(j2.interpretation, .personalPhotoCollection)
+        XCTAssertEqual(tr2.configureRequests.count, 0)
+        XCTAssertEqual(host2Retry.persistedState?.initialSeedUnconfirmed, false)
+
+        // 3. Post-confirm edit DURING interrupted setup (scan/start succeeded, scan/finish failed):
+        //    owner toggles keep_originals=true and facet="travel" via `markPostSetup*Dirty()` ->
+        //    because `initialSetupSent` is already true on disk, post-confirm edit is kept and sent
+        //    as single-field configure once the interrupted scan finishes!
+        let j3 = FakeJournal159()
+        j3.failNextScanFinish = true
+        var st3 = FolderPhotoSyncState()
+        st3.prepareNewFolderSetup()
+        let pol3Init = FolderPhotoLivePolicy(
+            folderID: "f-interrupted", displayName: "Trips", interpretation: .mixed,
+            keepOriginals: false, facet: nil, isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host3 = MockRunnerHost(policy: pol3Init, state: st3)
+        let tr3 = MockRunnerTransport(folderID: "f-interrupted", candidateID: "c-3")
+        tr3.scanStartResponder = { j3.applyScanStart($0) }
+        tr3.scanFinishResponder = { j3.applyScanFinish($0) }
+        tr3.configureResponder = { j3.applyConfigure($0) }
+        tr3.statusResponder = { .ok(FolderPhotoStatusResponse(ok: true, status: j3.status(folderID: $0))) }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host3, transport: tr3)
+        XCTAssertEqual(host3.persistedState?.scanCompleted, false)
+        XCTAssertEqual(host3.persistedState?.initialSetupSent, true)
+
+        // Owner edits keep_originals=true and facet="travel" while setup is interrupted!
+        var midSetupState = try XCTUnwrap(host3.persistedState)
+        midSetupState.markPostSetupKeepOriginalsDirty()
+        midSetupState.markPostSetupFacetDirty()
+        host3.persistedState = midSetupState
+        host3.policy = FolderPhotoLivePolicy(
+            folderID: "f-interrupted", displayName: "Trips", interpretation: .mixed,
+            keepOriginals: true, facet: "travel", isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 2
+        )
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host3, transport: tr3)
+        XCTAssertEqual(host3.persistedState?.scanCompleted, true)
+        XCTAssertEqual(tr3.configureRequests.count, 1)
+        XCTAssertEqual(tr3.configureRequests[0].keepOriginals, true)
+        XCTAssertEqual(tr3.configureRequests[0].facet, "travel")
+        XCTAssertNil(tr3.configureRequests[0].interpretation)
+        XCTAssertNil(tr3.configureRequests[0].paused)
+        XCTAssertEqual(j3.keepOriginals, true)
+        XCTAssertEqual(j3.facet, "travel")
+
+        // 4. Fail-closed pre-send save failure for initial seed sends ZERO scan/start!
+        var st4 = FolderPhotoSyncState()
+        st4.prepareNewFolderSetup()
+        let host4 = MockRunnerHost(policy: pol1, state: st4)
+        host4.failCommits = true
+        let tr4 = MockRunnerTransport(folderID: "f-fail", candidateID: "c-4")
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host4, transport: tr4)
+        XCTAssertEqual(tr4.scanStartRequests.count, 0, "Failed durable pre-send spend must send 0 scan/start")
+        XCTAssertEqual(host4.persistedState?.initialSetupSent, false)
     }
 }
