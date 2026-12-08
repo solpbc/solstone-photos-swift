@@ -379,10 +379,10 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     /// from finishing a full scan without older files and leaking them into `scan/changes`.
     public var needsWalkBeforeFullScan: Bool
     public var bootstrapZeroScanPending: Bool
-    /// Set `true` ONLY when `scanOlderPhotoHistory()` ran on an existing opted-in folder;
-    /// cleared when `status.isPhotoHistoryOptedIn` becomes `true`, on `optInExistingFolder`,
-    /// `prepareNewFolderSetup`, or `restartSetup`.
-    public var olderPhotoHistoryScanned: Bool
+    /// Persisted intent set `true` when `scanOlderPhotoHistory()` is invoked on an existing
+    /// opted-in folder; cleared when `status.isPhotoHistoryOptedIn` becomes `true`, or on
+    /// `optInExistingFolder`, `prepareNewFolderSetup`, or `restartSetup`.
+    public var olderPhotoHistoryScanRequested: Bool
     public var configDirty: Bool
     public var pendingRange: PhotoRangeSpec?
     public var pendingWidenRange: PhotoRangeSpec?
@@ -397,6 +397,19 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     public var retryAfterMs: Int64?
     public var lastReportedAccess: String?
 
+    /// Derived completion flag: `true` ONLY after an existing folder's older-file metadata scan
+    /// has actually completed (`scanCompleted && !needsFullScan && !needsWalkBeforeFullScan &&
+    /// !hasHeldOutPhotoHistory && pendingRange == nil`). Interrupted, pending, or failed scans
+    /// never report completion; canceling the journal range picker preserves the completed scan.
+    public var olderPhotoHistoryScanned: Bool {
+        self.olderPhotoHistoryScanRequested
+            && self.scanCompleted
+            && !self.needsFullScan
+            && !self.needsWalkBeforeFullScan
+            && !self.hasHeldOutPhotoHistory
+            && self.pendingRange == nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case schema
         case nextSeq = "next_seq"
@@ -407,13 +420,17 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         case needsFullScan = "needs_full_scan"
         case needsWalkBeforeFullScan = "needs_walk_before_full_scan"
         case bootstrapZeroScanPending = "bootstrap_zero_scan_pending"
-        case olderPhotoHistoryScanned = "older_photo_history_scanned"
+        case olderPhotoHistoryScanRequested = "older_photo_history_scan_requested"
         case configDirty = "config_dirty"
         case pendingRange = "pending_range"
         case pendingWidenRange = "pending_widen_range"
         case pendingRemovedIDs = "pending_removed_ids"
         case pendingWanted = "pending_wanted"
         case recognizedExport = "recognized_export"
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case olderPhotoHistoryScanned = "older_photo_history_scanned"
     }
 
     public init() {
@@ -426,7 +443,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = false
         self.bootstrapZeroScanPending = false
-        self.olderPhotoHistoryScanned = false
+        self.olderPhotoHistoryScanRequested = false
         self.configDirty = true
         self.pendingRange = nil
         self.pendingWidenRange = nil
@@ -441,6 +458,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         self.schema = try c.decodeIfPresent(Int.self, forKey: .schema) ?? Self.currentSchema
         self.nextSeq = try c.decodeIfPresent(UInt64.self, forKey: .nextSeq) ?? 1
         self.items = try c.decodeIfPresent([String: FolderPhotoTrackedItem].self, forKey: .items) ?? [:]
@@ -450,7 +468,8 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsFullScan = try c.decodeIfPresent(Bool.self, forKey: .needsFullScan) ?? true
         self.needsWalkBeforeFullScan = try c.decodeIfPresent(Bool.self, forKey: .needsWalkBeforeFullScan) ?? false
         self.bootstrapZeroScanPending = try c.decodeIfPresent(Bool.self, forKey: .bootstrapZeroScanPending) ?? false
-        self.olderPhotoHistoryScanned = try c.decodeIfPresent(Bool.self, forKey: .olderPhotoHistoryScanned) ?? false
+        self.olderPhotoHistoryScanRequested = try c.decodeIfPresent(Bool.self, forKey: .olderPhotoHistoryScanRequested)
+            ?? (try legacy.decodeIfPresent(Bool.self, forKey: .olderPhotoHistoryScanned) ?? false)
         self.configDirty = try c.decodeIfPresent(Bool.self, forKey: .configDirty) ?? true
         self.pendingRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .pendingRange)
         self.pendingWidenRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .pendingWidenRange)
@@ -511,7 +530,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     public mutating func prepareNewFolderSetup() {
         self.preOptInExcluded.removeAll()
         self.bootstrapZeroScanPending = false
-        self.olderPhotoHistoryScanned = false
+        self.olderPhotoHistoryScanRequested = false
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = false
         self.configDirty = true
@@ -535,7 +554,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = false
         self.bootstrapZeroScanPending = true
-        self.olderPhotoHistoryScanned = false
+        self.olderPhotoHistoryScanRequested = false
         self.configDirty = true
         self.pendingRange = .newOnly
         self.pendingWidenRange = nil
@@ -554,7 +573,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     public mutating func scanOlderPhotoHistory() {
         self.preOptInExcluded.removeAll()
         self.bootstrapZeroScanPending = false
-        self.olderPhotoHistoryScanned = true
+        self.olderPhotoHistoryScanRequested = true
         if !self.scanCompleted {
             self.pendingRange = .newOnly
         } else {
@@ -597,7 +616,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.scanCompleted = false
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = false
-        self.olderPhotoHistoryScanned = false
+        self.olderPhotoHistoryScanRequested = false
         self.configDirty = true
         self.pendingRemovedIDs.removeAll()
         self.pendingWanted.removeAll()
@@ -638,7 +657,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.hydrateCollection(status.collection)
         self.lastStatus = status
         if status.isPhotoHistoryOptedIn {
-            self.olderPhotoHistoryScanned = false
+            self.olderPhotoHistoryScanRequested = false
         }
     }
 

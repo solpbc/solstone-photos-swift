@@ -347,21 +347,48 @@ final class FolderPhotoSyncTests: XCTestCase {
         XCTAssertTrue(state.items.values.first?.deferredPostOptIn == true)
 
         // Now trigger scanOlderPhotoHistory BEFORE 0-item bootstrap finishes:
+        // Interrupted/pending scan MUST NOT report olderPhotoHistoryScanned == true until completed!
         state.scanOlderPhotoHistory()
         XCTAssertFalse(state.hasHeldOutPhotoHistory)
         XCTAssertFalse(state.bootstrapZeroScanPending)
-        XCTAssertTrue(state.olderPhotoHistoryScanned)
+        XCTAssertTrue(state.olderPhotoHistoryScanRequested)
+        XCTAssertFalse(state.olderPhotoHistoryScanned, "Pending/interrupted older-history scan must not report completion")
         XCTAssertEqual(state.pendingRange, PhotoRangeSpec.newOnly, "Must preserve pendingRange=.newOnly when !scanCompleted")
         XCTAssertTrue(state.needsWalkBeforeFullScan)
         XCTAssertFalse(state.canRunFullScan, "Must NOT run buildFullScan before a complete walk populates old photos")
         XCTAssertTrue(state.buildChanges(folderID: "photos-1", completeListing: true).isEmpty, "Must emit 0 scan/changes while walk-gated")
 
-        // Race 2: Incomplete walk MUST NOT clear needsWalkBeforeFullScan!
+        let uncoveredStatus = PhotoCollectionStatus(
+            collection: self.folderRef,
+            state: "on",
+            substate: "steady",
+            upgradeState: .sharedPhotoPathActive,
+            counts: PhotoCollectionCounts(scannedTotal: 1, selected: 0, inJournal: 0, available: 1),
+            historyEstimates: [
+                "none": PhotoCollectionHistoryEstimate(covered: true),
+                "all": PhotoCollectionHistoryEstimate(covered: false, deltaPhotos: 1, photos: 1),
+            ]
+        )
+        let pendingPolicy = FolderPhotoControlsPolicy(
+            folderID: "photos-1",
+            folderPhotosCapabilityListed: true,
+            isSetup: false,
+            kindsPhotosEnabled: true,
+            photoPathOptedIn: true,
+            photoHistoryOptedIn: false,
+            hasHeldOutPhotoHistory: state.hasHeldOutPhotoHistory,
+            olderPhotoHistoryScanned: state.olderPhotoHistoryScanned,
+            photoStatus: FolderPhotoStatusSummary(status: uncoveredStatus)
+        )
+        XCTAssertFalse(pendingPolicy.showsOlderPhotosScannedPrompt, "Interrupted/pending scan must not show scanned prompt")
+
+        // Race 2: Incomplete walk MUST NOT clear needsWalkBeforeFullScan or report completion!
         state.applyWalkAndProbes(allWalkedFiles: walkWithRenameAndNew, photoFiles: walkWithRenameAndNew, probeResults: [], completeListing: false)
         XCTAssertTrue(state.needsWalkBeforeFullScan)
         XCTAssertFalse(state.canRunFullScan)
+        XCTAssertFalse(state.olderPhotoHistoryScanned)
 
-        // Complete walk probes old_renamed.jpg and clears needsWalkBeforeFullScan:
+        // Complete walk probes old_renamed.jpg and clears needsWalkBeforeFullScan (still not scanned until full scan finishes!):
         let probes2 = state.planMetadataProbes(allWalkedFiles: walkWithRenameAndNew, photoFiles: walkWithRenameAndNew, allowRemote: false)
         XCTAssertEqual(probes2.map(\.relativePath), ["old_renamed.jpg"])
         state.applyWalkAndProbes(allWalkedFiles: walkWithRenameAndNew, photoFiles: walkWithRenameAndNew, probeResults: [
@@ -369,6 +396,7 @@ final class FolderPhotoSyncTests: XCTestCase {
         ], completeListing: true)
         XCTAssertFalse(state.needsWalkBeforeFullScan)
         XCTAssertTrue(state.canRunFullScan)
+        XCTAssertFalse(state.olderPhotoHistoryScanned, "Must stay false until full scan completes on the journal")
 
         // Full scan includes ONLY old_renamed.jpg (NOT deferred post-opt-in new.jpg); configure keeps range="none";
         // THEN scan/changes emits ONLY new.jpg as prospective arrival!
@@ -385,11 +413,38 @@ final class FolderPhotoSyncTests: XCTestCase {
         ))
         XCTAssertEqual(cfg.range, PhotoRangeSpec.newOnly)
         XCTAssertNil(cfg.widenRange)
-        state.markConfigured(status: self.makeStatus())
-        XCTAssertTrue(state.olderPhotoHistoryScanned, "Must remain true until owner confirms a historical range")
+        state.markConfigured(status: uncoveredStatus)
+        XCTAssertTrue(state.olderPhotoHistoryScanned, "Derived true once older-file metadata scan + range=none completes")
+
+        // Canceling the journal range picker preserves the completed scan result and leaves older pixels on device.
+        state.hydrateStatus(uncoveredStatus)
+        XCTAssertTrue(state.olderPhotoHistoryScanned, "Canceling journal range picker must preserve completed scan")
+        XCTAssertTrue(state.pendingWanted.isEmpty, "Zero older pixels may be leased when picker is cancelled")
+        let afterCancelPolicy = FolderPhotoControlsPolicy(
+            folderID: "photos-1",
+            folderPhotosCapabilityListed: true,
+            isSetup: false,
+            kindsPhotosEnabled: true,
+            photoPathOptedIn: true,
+            photoHistoryOptedIn: false,
+            hasHeldOutPhotoHistory: state.hasHeldOutPhotoHistory,
+            olderPhotoHistoryScanned: state.olderPhotoHistoryScanned,
+            photoStatus: FolderPhotoStatusSummary(status: uncoveredStatus)
+        )
+        XCTAssertTrue(afterCancelPolicy.showsOlderPhotosScannedPrompt)
 
         let changes = state.buildChanges(folderID: "photos-1", completeListing: true)
         XCTAssertEqual(changes.flatMap(\.request.addedOrUpdated).map(\.relativePath), ["new.jpg"])
+
+        // A 409 scan restart interrupts completion until the rescan finishes again.
+        state.handleScanRestart()
+        XCTAssertFalse(state.olderPhotoHistoryScanned, "409 scan restart must not report completion until rescan finishes")
+        let rescan = try XCTUnwrap(state.buildFullScan(
+            folderID: "photos-1", scanID: "s-older-2", displayName: "Photos", deviceName: "iPhone",
+            deviceKind: "iphone", interpretation: .mixed, keepOriginals: false, facet: nil
+        ))
+        state.markFullScanFinished(sentRevisions: rescan.sentRevisions, status: uncoveredStatus)
+        XCTAssertTrue(state.olderPhotoHistoryScanned, "Completion restores once restart rescan finishes")
 
         // Once journal reports an active history range (isPhotoHistoryOptedIn == true), olderPhotoHistoryScanned clears.
         let optedHistoryStatus = PhotoCollectionStatus(
@@ -401,6 +456,7 @@ final class FolderPhotoSyncTests: XCTestCase {
         )
         state.hydrateStatus(optedHistoryStatus)
         XCTAssertFalse(state.olderPhotoHistoryScanned)
+        XCTAssertFalse(state.olderPhotoHistoryScanRequested)
     }
 
     func testUnsupportedOriginalCloudWaitingOfflineAndDownedSubmount() throws {
