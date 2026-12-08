@@ -201,7 +201,10 @@ public nonisolated enum FolderPhotoSyncRunner {
         }
 
         // 2. Full scan (`scan/start -> scan/batch* -> scan/finish`).
-        if state.canRunFullScan {
+        // If the journal already reported `.off` and no explicit device re-enable is pending,
+        // skip routine scans/configures/changes and only refresh status (read-only on tombstone).
+        let turnedOffInactive = state.lastStatus?.state == "off" && !state.pendingActivate
+        if !turnedOffInactive && state.canRunFullScan {
             guard !Task.isCancelled,
                   let scanPolicy = await host.livePolicy(),
                   scanPolicy.canSyncMetadata,
@@ -220,7 +223,19 @@ public nonisolated enum FolderPhotoSyncRunner {
             switch await transport.postScanStart(full.start) {
             case .ok(let startResp):
                 guard let afterStart = await host.livePolicy(), afterStart.canSyncMetadata else { return }
-                state.hydrateCollection(startResp.collection)
+                let consumedActivate = full.start.activate && state.pendingActivate
+                state.markScanStarted(collection: startResp.collection, activated: full.start.activate)
+                if consumedActivate {
+                    guard await Self.mergeConcurrentMutations(
+                        into: &state,
+                        currentPolicy: afterStart,
+                        seenConfigGeneration: &seenConfigGeneration,
+                        seenOlderScanRequested: &seenOlderScanRequested,
+                        seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                        host: host
+                    ) else { return }
+                    guard await host.commitState(state, status: nil) else { return }
+                }
             case .disabled:
                 await host.markFolderPhotosDisabled(); return
             case .scanRestart:
@@ -233,7 +248,20 @@ public nonisolated enum FolderPhotoSyncRunner {
                 ); return
             case .busy(let seconds):
                 await Self.scheduleBusy(seconds: seconds, host: host); return
-            case .transient, .rejected:
+            case .transient:
+                return
+            case .rejected:
+                if !full.start.activate {
+                    await Self.refreshTurnedOffStatus(
+                        folderID: folderID,
+                        state: &state,
+                        seenConfigGeneration: &seenConfigGeneration,
+                        seenOlderScanRequested: &seenOlderScanRequested,
+                        seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                        host: host,
+                        transport: transport
+                    )
+                }
                 return
             }
 
@@ -257,7 +285,18 @@ public nonisolated enum FolderPhotoSyncRunner {
                     ); return
                 case .busy(let seconds):
                     await Self.scheduleBusy(seconds: seconds, host: host); return
-                case .transient, .rejected:
+                case .transient:
+                    return
+                case .rejected:
+                    await Self.refreshTurnedOffStatus(
+                        folderID: folderID,
+                        state: &state,
+                        seenConfigGeneration: &seenConfigGeneration,
+                        seenOlderScanRequested: &seenOlderScanRequested,
+                        seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                        host: host,
+                        transport: transport
+                    )
                     return
                 }
             }
@@ -291,43 +330,109 @@ public nonisolated enum FolderPhotoSyncRunner {
                 ); return
             case .busy(let seconds):
                 await Self.scheduleBusy(seconds: seconds, host: host); return
-            case .transient, .rejected:
+            case .transient:
+                return
+            case .rejected:
+                await Self.refreshTurnedOffStatus(
+                    folderID: folderID,
+                    state: &state,
+                    seenConfigGeneration: &seenConfigGeneration,
+                    seenOlderScanRequested: &seenOlderScanRequested,
+                    seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                    host: host,
+                    transport: transport
+                )
                 return
             }
         }
 
         // 3. Pending configure (`interpretation`, `keep_originals`, `paused`, `facet`, conditional `initial_range = "none"`).
-        if let cfgPolicy = await host.livePolicy(), cfgPolicy.canSyncMetadata {
-            guard await Self.mergeConcurrentMutations(
-                into: &state,
-                currentPolicy: cfgPolicy,
-                seenConfigGeneration: &seenConfigGeneration,
-                seenOlderScanRequested: &seenOlderScanRequested,
-                seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
-                host: host
-            ) else { return }
-            if let cfg = state.buildConfigure(
-                folderID: folderID,
-                displayName: cfgPolicy.displayName,
-                interpretation: cfgPolicy.interpretation,
-                keepOriginals: cfgPolicy.keepOriginals,
-                paused: cfgPolicy.isPaused,
-                facet: cfgPolicy.facet
-            ) {
-                switch await transport.postConfigure(cfg) {
-                case .ok(let status):
-                    guard let afterCfg = await host.livePolicy(), afterCfg.canSyncMetadata else { return }
-                    state.markConfigured(status: status, sentRequest: cfg)
+        if !turnedOffInactive {
+            if let cfgPolicy = await host.livePolicy(), cfgPolicy.canSyncMetadata {
+                guard await Self.mergeConcurrentMutations(
+                    into: &state,
+                    currentPolicy: cfgPolicy,
+                    seenConfigGeneration: &seenConfigGeneration,
+                    seenOlderScanRequested: &seenOlderScanRequested,
+                    seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                    host: host
+                ) else { return }
+                if let cfg = state.buildConfigure(
+                    folderID: folderID,
+                    displayName: cfgPolicy.displayName,
+                    interpretation: cfgPolicy.interpretation,
+                    keepOriginals: cfgPolicy.keepOriginals,
+                    paused: cfgPolicy.isPaused,
+                    facet: cfgPolicy.facet
+                ) {
+                    switch await transport.postConfigure(cfg) {
+                    case .ok(let status):
+                        guard let afterCfg = await host.livePolicy(), afterCfg.canSyncMetadata else { return }
+                        state.markConfigured(status: status, sentRequest: cfg)
+                        guard await Self.mergeConcurrentMutations(
+                            into: &state,
+                            currentPolicy: afterCfg,
+                            justConsumedConfig: true,
+                            seenConfigGeneration: &seenConfigGeneration,
+                            seenOlderScanRequested: &seenOlderScanRequested,
+                            seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                            host: host
+                        ) else { return }
+                        guard await host.commitState(state, status: status) else { return }
+                    case .disabled:
+                        await host.markFolderPhotosDisabled(); return
+                    case .scanRestart:
+                        await Self.handleScanRestart(
+                            state: &state,
+                            seenConfigGeneration: &seenConfigGeneration,
+                            seenOlderScanRequested: &seenOlderScanRequested,
+                            seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                            host: host
+                        ); return
+                    case .busy(let seconds):
+                        await Self.scheduleBusy(seconds: seconds, host: host); return
+                    case .transient:
+                        return
+                    case .rejected:
+                        await Self.refreshTurnedOffStatus(
+                            folderID: folderID,
+                            state: &state,
+                            seenConfigGeneration: &seenConfigGeneration,
+                            seenOlderScanRequested: &seenOlderScanRequested,
+                            seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                            host: host,
+                            transport: transport
+                        )
+                        return
+                    }
+                }
+            } else {
+                return
+            }
+
+            // 4. Incremental metadata changes (`scan/changes`).
+            for chunk in state.buildChanges(folderID: folderID, completeListing: walkComplete) {
+                guard !Task.isCancelled,
+                      let changesPolicy = await host.livePolicy(),
+                      changesPolicy.canSyncMetadata
+                else { return }
+                switch await transport.postScanChanges(chunk.request) {
+                case .ok(let resp):
+                    guard let afterChanges = await host.livePolicy(), afterChanges.canSyncMetadata else { return }
+                    state.markChangesApplied(
+                        sentRevisions: chunk.sentRevisions,
+                        sentRemovedIDs: chunk.sentRemovedIDs,
+                        status: resp.status
+                    )
                     guard await Self.mergeConcurrentMutations(
                         into: &state,
-                        currentPolicy: afterCfg,
-                        justConsumedConfig: true,
+                        currentPolicy: afterChanges,
                         seenConfigGeneration: &seenConfigGeneration,
                         seenOlderScanRequested: &seenOlderScanRequested,
                         seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
                         host: host
                     ) else { return }
-                    guard await host.commitState(state, status: status) else { return }
+                    guard await host.commitState(state, status: resp.status) else { return }
                 case .disabled:
                     await host.markFolderPhotosDisabled(); return
                 case .scanRestart:
@@ -340,51 +445,20 @@ public nonisolated enum FolderPhotoSyncRunner {
                     ); return
                 case .busy(let seconds):
                     await Self.scheduleBusy(seconds: seconds, host: host); return
-                case .transient, .rejected:
+                case .transient:
+                    return
+                case .rejected:
+                    await Self.refreshTurnedOffStatus(
+                        folderID: folderID,
+                        state: &state,
+                        seenConfigGeneration: &seenConfigGeneration,
+                        seenOlderScanRequested: &seenOlderScanRequested,
+                        seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+                        host: host,
+                        transport: transport
+                    )
                     return
                 }
-            }
-        } else {
-            return
-        }
-
-        // 4. Incremental metadata changes (`scan/changes`).
-        for chunk in state.buildChanges(folderID: folderID, completeListing: walkComplete) {
-            guard !Task.isCancelled,
-                  let changesPolicy = await host.livePolicy(),
-                  changesPolicy.canSyncMetadata
-            else { return }
-            switch await transport.postScanChanges(chunk.request) {
-            case .ok(let resp):
-                guard let afterChanges = await host.livePolicy(), afterChanges.canSyncMetadata else { return }
-                state.markChangesApplied(
-                    sentRevisions: chunk.sentRevisions,
-                    sentRemovedIDs: chunk.sentRemovedIDs,
-                    status: resp.status
-                )
-                guard await Self.mergeConcurrentMutations(
-                    into: &state,
-                    currentPolicy: afterChanges,
-                    seenConfigGeneration: &seenConfigGeneration,
-                    seenOlderScanRequested: &seenOlderScanRequested,
-                    seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
-                    host: host
-                ) else { return }
-                guard await host.commitState(state, status: resp.status) else { return }
-            case .disabled:
-                await host.markFolderPhotosDisabled(); return
-            case .scanRestart:
-                await Self.handleScanRestart(
-                    state: &state,
-                    seenConfigGeneration: &seenConfigGeneration,
-                    seenOlderScanRequested: &seenOlderScanRequested,
-                    seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
-                    host: host
-                ); return
-            case .busy(let seconds):
-                await Self.scheduleBusy(seconds: seconds, host: host); return
-            case .transient, .rejected:
-                return
             }
         }
 
@@ -396,6 +470,9 @@ public nonisolated enum FolderPhotoSyncRunner {
         switch await transport.fetchStatus(folderID: folderID) {
         case .ok(let resp):
             guard let afterStatus = await host.livePolicy(), afterStatus.canSyncMetadata else { return }
+            if resp.status.state == "off" {
+                state.pendingWanted.removeAll()
+            }
             state.hydrateStatus(resp.status)
             guard await Self.mergeConcurrentMutations(
                 into: &state,
@@ -406,6 +483,9 @@ public nonisolated enum FolderPhotoSyncRunner {
                 host: host
             ) else { return }
             guard await host.commitState(state, status: resp.status) else { return }
+            if resp.status.state == "off" {
+                return
+            }
         case .disabled:
             await host.markFolderPhotosDisabled(); return
         case .scanRestart:
@@ -690,6 +770,36 @@ public nonisolated enum FolderPhotoSyncRunner {
             host: host
         ) else { return }
         _ = await host.commitState(state, status: nil)
+    }
+
+    private static func refreshTurnedOffStatus(
+        folderID: String,
+        state: inout FolderPhotoSyncState,
+        seenConfigGeneration: inout UInt64,
+        seenOlderScanRequested: inout Bool,
+        seenHistoryUnlockGeneration: inout UInt64,
+        host: any FolderPhotoSyncHost,
+        transport: any FolderPhotoSyncTransport
+    ) async {
+        guard !Task.isCancelled,
+              let prePolicy = await host.livePolicy(),
+              prePolicy.canSyncMetadata,
+              case .ok(let resp) = await transport.fetchStatus(folderID: folderID),
+              resp.status.state == "off",
+              let postPolicy = await host.livePolicy(),
+              postPolicy.canSyncMetadata
+        else { return }
+        state.pendingWanted.removeAll()
+        state.hydrateStatus(resp.status)
+        guard await Self.mergeConcurrentMutations(
+            into: &state,
+            currentPolicy: postPolicy,
+            seenConfigGeneration: &seenConfigGeneration,
+            seenOlderScanRequested: &seenOlderScanRequested,
+            seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
+            host: host
+        ) else { return }
+        _ = await host.commitState(state, status: resp.status)
     }
 
     private static func scheduleBusy(

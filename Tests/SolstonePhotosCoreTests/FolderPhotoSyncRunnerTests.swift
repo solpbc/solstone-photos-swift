@@ -104,11 +104,18 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         var wantedResponse: FolderPhotoWantedResponse
         var onWanted: (@Sendable () async -> Void)?
         var onConfigure: (@Sendable () async -> Void)?
+        var scanStartResponder: (@Sendable (FolderPhotoScanStartRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanStartResponse>)?
+        var scanBatchResponder: (@Sendable (FolderPhotoScanBatchRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanBatchResponse>)?
+        var scanFinishResponder: (@Sendable (FolderPhotoScanFinishRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanFinishResponse>)?
         var configureResponder: (@Sendable (FolderPhotoConfigureRequest) async -> FolderPhotoRouteOutcome<PhotoCollectionStatus>)?
         var statusResponder: (@Sendable (String) async -> FolderPhotoRouteOutcome<FolderPhotoStatusResponse>)?
+        var wantedResponder: (@Sendable (String, Int) async -> FolderPhotoRouteOutcome<FolderPhotoWantedResponse>)?
         var uploadResponder: (@Sendable (MetaPhotoUpload) async -> FolderPhotoPixelUploadOutcome)?
         var uploadCount = 0
         var scanStartRequests: [FolderPhotoScanStartRequest] = []
+        var scanBatchCount = 0
+        var scanFinishCount = 0
+        var wantedFetchCount = 0
         var configureRequests: [FolderPhotoConfigureRequest] = []
 
         init(folderID: String, candidateID: String) {
@@ -140,14 +147,28 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         }
 
         func postScanStart(_ request: FolderPhotoScanStartRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanStartResponse> {
-            self.lock.withLock { self.scanStartRequests.append(request) }
+            let responder = self.lock.withLock { () -> (@Sendable (FolderPhotoScanStartRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanStartResponse>)? in
+                self.scanStartRequests.append(request)
+                return self.scanStartResponder
+            }
+            if let responder { return await responder(request) }
             return .ok(FolderPhotoScanStartResponse(ok: true, collection: .folder(deviceCID: "cid-1", folderID: request.folderID)))
         }
         func postScanBatch(_ request: FolderPhotoScanBatchRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanBatchResponse> {
-            .ok(FolderPhotoScanBatchResponse(ok: true, accepted: request.candidates.count))
+            let responder = self.lock.withLock { () -> (@Sendable (FolderPhotoScanBatchRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanBatchResponse>)? in
+                self.scanBatchCount += 1
+                return self.scanBatchResponder
+            }
+            if let responder { return await responder(request) }
+            return .ok(FolderPhotoScanBatchResponse(ok: true, accepted: request.candidates.count))
         }
         func postScanFinish(_ request: FolderPhotoScanFinishRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanFinishResponse> {
-            .ok(FolderPhotoScanFinishResponse(ok: true, selectionRevision: "s-1", status: self.status(folderID: request.folderID)))
+            let responder = self.lock.withLock { () -> (@Sendable (FolderPhotoScanFinishRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanFinishResponse>)? in
+                self.scanFinishCount += 1
+                return self.scanFinishResponder
+            }
+            if let responder { return await responder(request) }
+            return .ok(FolderPhotoScanFinishResponse(ok: true, selectionRevision: "s-1", status: self.status(folderID: request.folderID)))
         }
         func postScanChanges(_ request: FolderPhotoScanChangesRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanChangesResponse> {
             .ok(FolderPhotoScanChangesResponse(ok: true, selectionRevision: "s-2", status: self.status(folderID: request.folderID)))
@@ -166,8 +187,12 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
             return .ok(FolderPhotoStatusResponse(ok: true, status: self.status(folderID: folderID)))
         }
         func fetchWanted(folderID: String, limit: Int) async -> FolderPhotoRouteOutcome<FolderPhotoWantedResponse> {
-            let hook = self.lock.withLock { self.onWanted }
+            let (hook, responder) = self.lock.withLock { () -> ((@Sendable () async -> Void)?, (@Sendable (String, Int) async -> FolderPhotoRouteOutcome<FolderPhotoWantedResponse>)?) in
+                self.wantedFetchCount += 1
+                return (self.onWanted, self.wantedResponder)
+            }
             if let hook { await hook() }
+            if let responder { return await responder(folderID, limit) }
             return self.lock.withLock { .ok(self.wantedResponse) }
         }
         func postNonCopy(_ request: PhotoNonCopyReport) async -> FolderPhotoRouteOutcome<FolderPhotoNonCopyResponse> {
@@ -906,5 +931,197 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
         XCTAssertTrue(host.persistedState?.pendingWanted.isEmpty ?? false, "Valid bound retry ACKs must settle both A and B")
         XCTAssertEqual(host.releaseCalls, ["a.jpg", "b.jpg"], "Cloud downloads must evict only after matching bound ACKs")
+    }
+
+    func testTurnOffTombstoneSurvivesRoutineQueuedRestartedFullScanAndResumesOnExplicitReenable() async throws {
+        // Stateful journal tombstone model matching collections.rs (`folder_scan_start`, `folder_update_status`, `lease_folder_wanted`).
+        final class TombstoneJournal: @unchecked Sendable {
+            private let lock = NSLock()
+            var tombstone = false
+            var failNextBatch = false
+            var collectionActive = false
+
+            func hTurnOff() {
+                self.lock.withLock {
+                    self.tombstone = true
+                    self.collectionActive = false
+                }
+            }
+
+            func isTurnedOff() -> Bool {
+                self.lock.withLock { self.tombstone }
+            }
+
+            func scanStart(_ req: FolderPhotoScanStartRequest) -> FolderPhotoRouteOutcome<FolderPhotoScanStartResponse> {
+                self.lock.withLock {
+                    if !req.activate && self.tombstone {
+                        return .rejected(statusCode: 400, reasonCode: "photo collection is turned off")
+                    }
+                    if req.activate {
+                        self.tombstone = false
+                    }
+                    self.collectionActive = true
+                    return .ok(FolderPhotoScanStartResponse(ok: true, collection: .folder(deviceCID: "cid-1", folderID: req.folderID)))
+                }
+            }
+
+            func scanBatch(_ req: FolderPhotoScanBatchRequest) -> FolderPhotoRouteOutcome<FolderPhotoScanBatchResponse> {
+                self.lock.withLock {
+                    if self.tombstone {
+                        return .rejected(statusCode: 400, reasonCode: "photo collection is turned off")
+                    }
+                    if self.failNextBatch {
+                        self.failNextBatch = false
+                        return .transient
+                    }
+                    return .ok(FolderPhotoScanBatchResponse(ok: true, accepted: req.candidates.count))
+                }
+            }
+
+            func scanFinish(_ req: FolderPhotoScanFinishRequest) -> FolderPhotoRouteOutcome<FolderPhotoScanFinishResponse> {
+                self.lock.withLock {
+                    if self.tombstone {
+                        return .rejected(statusCode: 400, reasonCode: "photo collection is turned off")
+                    }
+                    let st = PhotoCollectionStatus(
+                        collection: .folder(deviceCID: "cid-1", folderID: req.folderID),
+                        state: "on",
+                        substate: "steady",
+                        upgradeState: .sharedPhotoPathActive
+                    )
+                    return .ok(FolderPhotoScanFinishResponse(ok: true, selectionRevision: "s-1", status: st))
+                }
+            }
+
+            func status(folderID: String) -> FolderPhotoRouteOutcome<FolderPhotoStatusResponse> {
+                self.lock.withLock {
+                    let st = PhotoCollectionStatus(
+                        collection: .folder(deviceCID: "cid-1", folderID: folderID),
+                        state: self.tombstone ? "off" : "on",
+                        substate: self.tombstone ? "turned_off" : "steady",
+                        upgradeState: .sharedPhotoPathActive
+                    )
+                    return .ok(FolderPhotoStatusResponse(ok: true, status: st))
+                }
+            }
+
+            func wanted(folderID: String, cid: String) -> FolderPhotoRouteOutcome<FolderPhotoWantedResponse> {
+                self.lock.withLock {
+                    if self.tombstone {
+                        return .rejected(statusCode: 400, reasonCode: "photo collection is turned off")
+                    }
+                    return .ok(FolderPhotoWantedResponse(
+                        collection: .folder(deviceCID: "cid-1", folderID: folderID),
+                        wanted: [
+                            PhotoWantedContractItem(
+                                candidateID: cid,
+                                capturedAt: "2026-07-14T10:00:00Z",
+                                reasonKind: "initial_range",
+                                deliveryMode: "preview_512",
+                                maxEdge: 512,
+                                maxBytes: 262_144,
+                                selectionRevision: "s-1",
+                                wantedRevision: "w-resume-1",
+                                canReportGone: true
+                            ),
+                        ]
+                    ))
+                }
+            }
+        }
+
+        // 1. Fresh folder setup activates once (`activate: true`), persists `pendingActivate = false`
+        //    immediately on `scan/start` OK so even an interrupted batch retry sends `activate: false`.
+        let ready = self.readyState()
+        var initialState = ready.0
+        let cid = ready.1
+        initialState.prepareNewFolderSetup()
+        initialState.scanCompleted = false
+        initialState.items[cid]?.syncedRevision = nil
+        initialState.items[cid]?.syncedRelPath = nil
+        initialState.items[cid]?.syncedAvailability = nil
+
+        let policy = FolderPhotoLivePolicy(
+            folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let journal = TombstoneJournal()
+        journal.failNextBatch = true
+        let host = MockRunnerHost(policy: policy, state: initialState)
+        let transport = MockRunnerTransport(folderID: "f-1", candidateID: cid)
+        transport.scanStartResponder = { journal.scanStart($0) }
+        transport.scanBatchResponder = { journal.scanBatch($0) }
+        transport.scanFinishResponder = { journal.scanFinish($0) }
+        transport.statusResponder = { journal.status(folderID: $0) }
+        transport.wantedResponder = { fid, _ in journal.wanted(folderID: fid, cid: cid) }
+
+        // Pass 1: `scan/start` succeeds with `activate: true`, then `scan/batch` fails transiently.
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [true])
+        XCTAssertEqual(host.persistedState?.pendingActivate, false, "pendingActivate must clear as soon as scan/start succeeds")
+        XCTAssertEqual(host.persistedState?.needsFullScan, true)
+        XCTAssertEqual(transport.uploadCount, 0)
+
+        // H clicks Sources -> Turn off BEFORE the interrupted full scan retries.
+        journal.hTurnOff()
+
+        // Pass 2 (queued retry of interrupted full scan): MUST send `activate: false`, leave tombstone intact,
+        // upload 0 pixels, and refresh status -> `.off`.
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [true, false])
+        XCTAssertTrue(journal.isTurnedOff(), "Queued full scan retry must leave H turn_off tombstone intact")
+        XCTAssertEqual(host.persistedState?.lastStatus?.state, "off")
+        XCTAssertEqual(transport.uploadCount, 0)
+        XCTAssertEqual(transport.wantedFetchCount, 0)
+
+        // Pass 3 (simulated app restart reloading persisted JSON + routine `handleScanRestart` / `restartSetup`):
+        let reloadedData = try XCTUnwrap(host.persistedState).toJSONData()
+        var restartedState = FolderPhotoSyncState.fromJSONData(reloadedData)
+        XCTAssertEqual(restartedState.pendingActivate, false, "Persisted pendingActivate=false must survive restart")
+        restartedState.handleScanRestart()
+        XCTAssertEqual(restartedState.pendingActivate, false)
+        restartedState.restartSetup()
+        XCTAssertEqual(restartedState.pendingActivate, false)
+        let restartedHost = MockRunnerHost(policy: policy, state: restartedState)
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: restartedHost, transport: transport)
+        XCTAssertEqual(transport.scanStartRequests.map(\.activate), [true, false, false])
+        XCTAssertTrue(journal.isTurnedOff(), "Restarted full scan must leave H turn_off tombstone intact")
+        XCTAssertEqual(restartedHost.persistedState?.lastStatus?.state, "off")
+        XCTAssertEqual(transport.uploadCount, 0)
+        XCTAssertEqual(transport.wantedFetchCount, 0)
+
+        // Pass 4 (subsequent steady tick while off): skips scan/start spam, stays off, 0 pixels.
+        let startsBeforeSteadyOff = transport.scanStartRequests.count
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: restartedHost, transport: transport)
+        XCTAssertEqual(transport.scanStartRequests.count, startsBeforeSteadyOff)
+        XCTAssertTrue(journal.isTurnedOff())
+        XCTAssertEqual(transport.uploadCount, 0)
+
+        // Pass 5 (normal explicit device re-enable): sends `activate: true`, deletes tombstone, completes
+        // full scan, clears `pendingActivate`, and resumes pixel delivery.
+        var reenabled = try XCTUnwrap(restartedHost.persistedState)
+        reenabled.requestExplicitReenable()
+        reenabled.needsWalkBeforeFullScan = false
+        restartedHost.persistedState = reenabled
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: restartedHost, transport: transport)
+        XCTAssertEqual(transport.scanStartRequests.last?.activate, true, "Explicit device re-enable must send activate: true")
+        XCTAssertFalse(journal.isTurnedOff(), "Explicit device re-enable must clear journal tombstone")
+        XCTAssertEqual(restartedHost.persistedState?.pendingActivate, false)
+        XCTAssertEqual(restartedHost.persistedState?.scanCompleted, true)
+        XCTAssertEqual(transport.uploadCount, 1, "Explicit device re-enable must resume pixel delivery")
+
+        // Verify pre-0.2.8 persisted JSON without `pending_activate` migrates safely.
+        let legacyRescanJSON = Data("""
+        {"schema":1,"scan_completed":true,"needs_full_scan":true,"items":{}}
+        """.utf8)
+        let legacyRescan = FolderPhotoSyncState.fromJSONData(legacyRescanJSON)
+        XCTAssertEqual(legacyRescan.pendingActivate, false, "Pre-0.2.8 active folder rescan must default pendingActivate=false")
+
+        let legacyInitialJSON = Data("""
+        {"schema":1,"scan_completed":false,"needs_full_scan":true,"items":{}}
+        """.utf8)
+        let legacyInitial = FolderPhotoSyncState.fromJSONData(legacyInitialJSON)
+        XCTAssertEqual(legacyInitial.pendingActivate, true, "Pre-0.2.8 incomplete initial setup must default pendingActivate=true")
     }
 }
