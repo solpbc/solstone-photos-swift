@@ -38,6 +38,12 @@ public nonisolated struct FolderPhotoWireRequest: Equatable, Sendable {
 /// Wire constants, route paths, validators, request builders, and journal deep-link helpers shared by Apple folder adapters.
 public nonisolated enum FolderPhotoWire {
     public static let capability = PhotoCollectionContract.folderPhotosCapability
+    public static let capabilityV2 = PhotoCollectionContract.folderPhotosV2Capability
+
+    /// Single shared capability predicate for Apple folder clients (`folder_photos_v2` or legacy `folder_photos`).
+    public static func supportsCapability<S: Sequence>(_ capabilities: S) -> Bool where S.Element == String {
+        PhotoCollectionContract.supportsFolderPhotos(capabilities: capabilities)
+    }
     public static let photosIngestSource = "photos"
     public static let previewSubmittedFilename = "library_photo.jpg"
     public static let originalAcceptedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "gif"]

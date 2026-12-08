@@ -11,10 +11,18 @@ public nonisolated enum PhotoCollectionContract {
     public static let applePhotoKitProvider = "apple_photokit"
     public static let photosLibraryIngestCapability = "photos_library_ingest"
     public static let folderPhotosCapability = "folder_photos"
+    public static let folderPhotosV2Capability = "folder_photos_v2"
     public static let photosLibraryMacCapability = "photos_library_mac"
     public static let preview512MaxEdge = 512
     public static let preview512MaxBytes: UInt64 = 2 * 1024 * 1024
     public static let originalMaxBytes: UInt64 = 64 * 1024 * 1024
+
+    /// Whether a journal's `/api/system/status` capabilities list enables the shared folder-photo path.
+    /// Accepts either `folder_photos_v2` (journals isolating older folder clients) or legacy
+    /// `folder_photos` (existing explicit-test journals).
+    public static func supportsFolderPhotos<S: Sequence>(capabilities: S) -> Bool where S.Element == String {
+        capabilities.contains { $0 == folderPhotosV2Capability || $0 == folderPhotosCapability }
+    }
 }
 
 /// Stable identifier of one photo collection in the journal.

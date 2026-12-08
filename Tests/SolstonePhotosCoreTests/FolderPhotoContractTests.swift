@@ -463,4 +463,23 @@ final class FolderPhotoContractTests: XCTestCase {
         XCTAssertEqual(ncReq.method, "POST")
         XCTAssertEqual(ncReq.path, FolderPhotoWire.nonCopyPath)
     }
+
+    func testFolderPhotosCapabilityPredicateAcceptsOldOnlyNewOnlyOrBothAndRejectsNeither() {
+        // Old-only explicit-test journals stay usable.
+        XCTAssertTrue(PhotoCollectionContract.supportsFolderPhotos(capabilities: ["folder", "folder_photos"]))
+        XCTAssertTrue(FolderPhotoWire.supportsCapability(["folder_photos"]))
+
+        // New-only journals advertising only `folder_photos_v2` are accepted.
+        XCTAssertTrue(PhotoCollectionContract.supportsFolderPhotos(capabilities: ["folder", "folder_photos_v2"]))
+        XCTAssertTrue(FolderPhotoWire.supportsCapability(["folder_photos_v2"]))
+
+        // Both markers advertised together.
+        XCTAssertTrue(PhotoCollectionContract.supportsFolderPhotos(capabilities: ["folder", "folder_photos", "folder_photos_v2"]))
+        XCTAssertTrue(FolderPhotoWire.supportsCapability(["folder_photos", "folder_photos_v2"]))
+
+        // Neither marker (empty, unrelated capabilities, or near-miss names) is rejected.
+        XCTAssertFalse(PhotoCollectionContract.supportsFolderPhotos(capabilities: []))
+        XCTAssertFalse(FolderPhotoWire.supportsCapability(["folder", "photos_library_ingest", "photos_library_mac"]))
+        XCTAssertFalse(FolderPhotoWire.supportsCapability(["folder_photos_v3", "folder_photos ", "folder_photo"]))
+    }
 }
