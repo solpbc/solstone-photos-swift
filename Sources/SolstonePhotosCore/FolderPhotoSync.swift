@@ -386,6 +386,9 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     public var configDirty: Bool
     public var pendingRange: PhotoRangeSpec?
     public var pendingWidenRange: PhotoRangeSpec?
+    /// Monotonic counter incremented exclusively by `unlockHistory(range:)` so concurrent
+    /// merge logic can distinguish a fresh history unlock from a pre-commit bootstrap `pendingRange`.
+    public var historyUnlockGeneration: UInt64
     public var pendingRemovedIDs: Set<String>
     public var pendingWanted: [String: FolderPhotoPendingWantedLease]
     public var recognizedExport: PhotoRecognizedExportHint?
@@ -424,6 +427,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         case configDirty = "config_dirty"
         case pendingRange = "pending_range"
         case pendingWidenRange = "pending_widen_range"
+        case historyUnlockGeneration = "history_unlock_generation"
         case pendingRemovedIDs = "pending_removed_ids"
         case pendingWanted = "pending_wanted"
         case recognizedExport = "recognized_export"
@@ -447,6 +451,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.configDirty = true
         self.pendingRange = nil
         self.pendingWidenRange = nil
+        self.historyUnlockGeneration = 0
         self.pendingRemovedIDs = []
         self.pendingWanted = [:]
         self.recognizedExport = nil
@@ -473,6 +478,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.configDirty = try c.decodeIfPresent(Bool.self, forKey: .configDirty) ?? true
         self.pendingRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .pendingRange)
         self.pendingWidenRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .pendingWidenRange)
+        self.historyUnlockGeneration = try c.decodeIfPresent(UInt64.self, forKey: .historyUnlockGeneration) ?? 0
         self.pendingRemovedIDs = try c.decodeIfPresent(Set<String>.self, forKey: .pendingRemovedIDs) ?? []
         self.pendingWanted = try c.decodeIfPresent([String: FolderPhotoPendingWantedLease].self, forKey: .pendingWanted) ?? [:]
         self.recognizedExport = try c.decodeIfPresent(PhotoRecognizedExportHint.self, forKey: .recognizedExport)
@@ -601,6 +607,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = true
         self.configDirty = true
+        self.historyUnlockGeneration &+= 1
         if self.scanCompleted {
             self.pendingWidenRange = range
             self.pendingRange = nil

@@ -101,6 +101,7 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         private let lock = NSLock()
         var wantedResponse: FolderPhotoWantedResponse
         var onWanted: (() async -> Void)?
+        var onConfigure: (() async -> Void)?
         var uploadCount = 0
         var configureRequests: [FolderPhotoConfigureRequest] = []
 
@@ -146,6 +147,8 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         }
         func postConfigure(_ request: FolderPhotoConfigureRequest) async -> FolderPhotoRouteOutcome<PhotoCollectionStatus> {
             self.lock.withLock { self.configureRequests.append(request) }
+            let hook = self.lock.withLock { self.onConfigure }
+            if let hook { await hook() }
             return .ok(self.status(folderID: request.folderID))
         }
         func fetchStatus(folderID: String) async -> FolderPhotoRouteOutcome<FolderPhotoStatusResponse> {
@@ -264,5 +267,110 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         )
         XCTAssertEqual(cleared.ids, ["f-1", "f-2"])
         XCTAssertEqual(transport.configureRequests.map(\.turnOff), [true, true])
+    }
+
+    func testExistingFolderOptInPreservesHeldOutHistoryAndClearsConfigDirty() async {
+        var state = FolderPhotoSyncState()
+        state.optInExistingFolder(existing: [(relPath: "old.jpg", inode: FolderPhotoInode(device: 1, inode: 99))])
+        let policy = FolderPhotoLivePolicy(
+            folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host = MockRunnerHost(policy: policy, state: state)
+        let transport = MockRunnerTransport(folderID: "f-1", candidateID: "cand-1")
+        transport.wantedResponse = FolderPhotoWantedResponse(
+            collection: .folder(deviceCID: "cid-1", folderID: "f-1"),
+            wanted: []
+        )
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.configureRequests.count, 1)
+        XCTAssertEqual(transport.configureRequests.first?.range, .newOnly)
+        XCTAssertEqual(host.persistedState?.hasHeldOutPhotoHistory, true, "Bootstrap configure(range: none) must keep pre-opt-in files held out")
+        XCTAssertEqual(host.persistedState?.olderPhotoHistoryScanned, false)
+        XCTAssertEqual(host.persistedState?.configDirty, false, "Clean bootstrap configure must clear configDirty")
+        XCTAssertNil(host.persistedState?.pendingRange)
+
+        // Second pass with no owner changes must NOT send a redundant configure.
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.configureRequests.count, 1)
+    }
+
+    func testConcurrentSettingsChangeDuringBootstrapConfigurePreservesHeldOutHistory() async {
+        var state = FolderPhotoSyncState()
+        state.optInExistingFolder(existing: [(relPath: "old.jpg", inode: FolderPhotoInode(device: 1, inode: 99))])
+        let initialPolicy = FolderPhotoLivePolicy(
+            folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host = MockRunnerHost(policy: initialPolicy, state: state)
+        let transport = MockRunnerTransport(folderID: "f-1", candidateID: "cand-1")
+        transport.wantedResponse = FolderPhotoWantedResponse(
+            collection: .folder(deviceCID: "cid-1", folderID: "f-1"),
+            wanted: []
+        )
+        transport.onConfigure = {
+            // Owner toggles keepOriginals while bootstrap configure(range: "none") is in flight.
+            // Disk still holds the pre-commit pendingRange == .newOnly; this must NOT be mistaken
+            // for an unlockHistory() call.
+            if var disk = host.persistedState {
+                disk.configDirty = true
+                host.persistedState = disk
+            }
+            host.policy = FolderPhotoLivePolicy(
+                folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: true,
+                facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+                allowRemoteCloudFetch: false, configGeneration: 2
+            )
+            transport.onConfigure = nil
+        }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(host.persistedState?.hasHeldOutPhotoHistory, true)
+        XCTAssertEqual(host.persistedState?.configDirty, true, "Concurrent keepOriginals change must remain dirty for next pass")
+        XCTAssertNil(host.persistedState?.pendingRange)
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.configureRequests.count, 2)
+        XCTAssertEqual(transport.configureRequests.last?.keepOriginals, true)
+        XCTAssertNil(transport.configureRequests.last?.range)
+        XCTAssertEqual(host.persistedState?.hasHeldOutPhotoHistory, true)
+        XCTAssertEqual(host.persistedState?.configDirty, false)
+    }
+
+    func testConcurrentUnlockHistoryDuringConfigurePropagatesUnlockGeneration() async {
+        var state = FolderPhotoSyncState()
+        state.optInExistingFolder(existing: [(relPath: "old.jpg", inode: FolderPhotoInode(device: 1, inode: 99))])
+        let initialPolicy = FolderPhotoLivePolicy(
+            folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host = MockRunnerHost(policy: initialPolicy, state: state)
+        let transport = MockRunnerTransport(folderID: "f-1", candidateID: "cand-1")
+        transport.wantedResponse = FolderPhotoWantedResponse(
+            collection: .folder(deviceCID: "cid-1", folderID: "f-1"),
+            wanted: []
+        )
+        transport.onConfigure = {
+            if var disk = host.persistedState {
+                disk.unlockHistory(range: .all)
+                host.persistedState = disk
+            }
+            host.policy = FolderPhotoLivePolicy(
+                folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+                facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+                allowRemoteCloudFetch: false, configGeneration: 2
+            )
+            transport.onConfigure = nil
+        }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(host.persistedState?.hasHeldOutPhotoHistory, false)
+        XCTAssertEqual(host.persistedState?.pendingWidenRange, .all)
+        XCTAssertEqual(host.persistedState?.needsFullScan, true)
+        XCTAssertEqual(host.persistedState?.needsWalkBeforeFullScan, true)
     }
 }
