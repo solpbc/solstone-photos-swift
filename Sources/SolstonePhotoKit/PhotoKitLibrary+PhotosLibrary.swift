@@ -269,15 +269,18 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
         func visibleAsset(_ identifier: String) -> PHAsset? {
             PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: Self.photosMetadataFetchOptions()).firstObject
         }
-        // The journal may have selected the asset on a different device. A miss
-        // here cannot settle it for every device that shares the journal.
+        // The journal may have selected the asset on a different device. When a cloud ID is
+        // present, resolve by cloud identity first (never trusting a colliding local identifier
+        // without positive cloud-ID proof). A miss here cannot settle it for every device.
         guard let asset = Self.resolveWantedAsset(
             localIdentifier: localIdentifier,
             cloudID: cloudID,
             find: visibleAsset,
             mapCloudID: { archivedID in
-                guard let identifier = Self.makeCloudIdentifier(archivedString: archivedID) else { return nil }
-                return try? self.library.localIdentifierMappings(for: [identifier])[identifier]?.get()
+                self.mapLocalIdentifier(forArchivedCloudID: archivedID)
+            },
+            localCloudID: { localID in
+                self.archivedCloudIdentifier(forLocalIdentifier: localID)
             }
         ) else {
             return self.photosAccess() == .full && self.availabilityState() == .available
@@ -394,8 +397,10 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
                 cloudID: cloudID,
                 find: visibleAsset,
                 mapCloudID: { archivedID in
-                    guard let identifier = Self.makeCloudIdentifier(archivedString: archivedID) else { return nil }
-                    return try? self.library.localIdentifierMappings(for: [identifier])[identifier]?.get()
+                    self.mapLocalIdentifier(forArchivedCloudID: archivedID)
+                },
+                localCloudID: { localID in
+                    self.archivedCloudIdentifier(forLocalIdentifier: localID)
                 }
             ) else {
                 continuation.finish()
@@ -447,15 +452,52 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
         return digest
     }
 
+    private func mapLocalIdentifier(forArchivedCloudID archivedID: String) -> String? {
+        guard let identifier = Self.makeCloudIdentifier(archivedString: archivedID) else { return nil }
+        if #available(iOS 27, macOS 27, *) {
+            return try? self.library.localIdentifierMappings(forSynced: [identifier])[identifier]?.get()
+        }
+        return try? self.library.localIdentifierMappings(for: [identifier])[identifier]?.get()
+    }
+
+    private func archivedCloudIdentifier(forLocalIdentifier localID: String) -> String? {
+        guard !localID.isEmpty,
+              let cloud = try? self.library.cloudIdentifierMappings(forLocalIdentifiers: [localID])[localID]?.get()
+        else { return nil }
+        return Self.archiveCloudIdentifier(cloud)
+    }
+
+    /// Resolves a journal-wanted asset strictly by positive identity:
+    /// - When `cloudID` is non-empty, resolves via `mapCloudID(cloudID)` FIRST so a foreign
+    ///   device's colliding `localIdentifier` can never select the wrong photo.
+    /// - Only falls back to `find(localIdentifier)` when `localCloudID?(localIdentifier)`
+    ///   positively equals that exact `cloudID` (e.g. a non-iCloud local library whose local
+    ///   asset owns the archived identifier directly).
+    /// - When `cloudID` is absent or empty, resolves `localIdentifier` (rejecting synthetic
+    ///   `cloud:` peer wire handles).
     public static func resolveWantedAsset<Asset>(
         localIdentifier: String,
         cloudID: String?,
         find: (String) -> Asset?,
-        mapCloudID: (String) -> String?
+        mapCloudID: (String) -> String?,
+        localCloudID: ((String) -> String?)? = nil
     ) -> Asset? {
-        if let local = find(localIdentifier) { return local }
-        guard let cloudID, let mappedID = mapCloudID(cloudID) else { return nil }
-        return find(mappedID)
+        if let trimmedCloud = cloudID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedCloud.isEmpty
+        {
+            if let mappedID = mapCloudID(trimmedCloud), let mapped = find(mappedID) {
+                return mapped
+            }
+            if !localIdentifier.hasPrefix("cloud:"),
+               let actualCloud = localCloudID?(localIdentifier)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               actualCloud == trimmedCloud
+            {
+                return find(localIdentifier)
+            }
+            return nil
+        }
+        guard !localIdentifier.hasPrefix("cloud:") else { return nil }
+        return find(localIdentifier)
     }
 
     /// Formats a `PHCloudIdentifier` using `archivalStringValue` on macOS 15.2+ / iOS 18.2+

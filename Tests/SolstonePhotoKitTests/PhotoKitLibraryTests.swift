@@ -96,20 +96,49 @@ final class PhotoKitLibraryTests: XCTestCase {
         XCTAssertEqual(kept?.hiddenOrGone.sorted(), ["gone", "hidden"])
     }
 
-    func testResolveWantedAssetPrefersLocalThenCloudID() {
-        let assets = ["local": 1, "mapped": 2]
+    func testResolveWantedAssetPrefersCloudIdentityOverCollidingLocalID() {
+        let assets = ["local": 1, "mapped": 2, "colliding": 3, "same-device-local": 4]
+        let localClouds = [
+            "colliding": "different-cloud-id",
+            "same-device-local": "unsynced-local-cloud-id",
+        ]
         func resolve(local: String, cloud: String?) -> Int? {
             PhotoKitLibrary.resolveWantedAsset(
                 localIdentifier: local,
                 cloudID: cloud,
                 find: { assets[$0] },
-                mapCloudID: { ["known-cloud-id": "mapped"][$0] }
+                mapCloudID: { ["known-cloud-id": "mapped"][$0] },
+                localCloudID: { localClouds[$0] }
             )
         }
+        // Without cloud_id, resolves local identifier directly (rejecting synthetic `cloud:` handles).
         XCTAssertEqual(resolve(local: "local", cloud: nil), 1)
-        XCTAssertEqual(resolve(local: "foreign", cloud: "known-cloud-id"), 2)
-        XCTAssertNil(resolve(local: "foreign", cloud: "unmapped"))
         XCTAssertNil(resolve(local: "foreign", cloud: nil))
+        XCTAssertNil(resolve(local: "cloud:abc", cloud: nil))
+
+        // With cloud_id, resolves mapped cloud asset FIRST even when localIdentifier collides!
+        XCTAssertEqual(resolve(local: "foreign", cloud: "known-cloud-id"), 2)
+        XCTAssertEqual(resolve(local: "colliding", cloud: "known-cloud-id"), 2)
+        XCTAssertEqual(resolve(local: "cloud:abc", cloud: "known-cloud-id"), 2)
+
+        // With unmapped cloud_id, NEVER falls back to an unverified or mismatched local asset.
+        XCTAssertNil(resolve(local: "foreign", cloud: "unmapped"))
+        XCTAssertNil(resolve(local: "colliding", cloud: "unmapped"))
+        XCTAssertNil(resolve(local: "local", cloud: "unmapped"))
+
+        // With unmapped cloud_id, accepts local asset ONLY when its own archived cloud ID matches.
+        XCTAssertEqual(resolve(local: "same-device-local", cloud: "unsynced-local-cloud-id"), 4)
+        XCTAssertNil(resolve(local: "same-device-local", cloud: "other-cloud-id"))
+
+        // Backwards-compatible 4-argument overload (no localCloudID) also fails closed on unmapped cloud_id.
+        XCTAssertNil(
+            PhotoKitLibrary.resolveWantedAsset(
+                localIdentifier: "local",
+                cloudID: "unmapped",
+                find: { assets[$0] },
+                mapCloudID: { _ in nil }
+            )
+        )
     }
 
     func testWireSourceTypePrecedence() {
