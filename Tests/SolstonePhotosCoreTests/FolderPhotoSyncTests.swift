@@ -353,7 +353,8 @@ final class FolderPhotoSyncTests: XCTestCase {
         XCTAssertFalse(state.bootstrapZeroScanPending)
         XCTAssertTrue(state.olderPhotoHistoryScanRequested)
         XCTAssertFalse(state.olderPhotoHistoryScanned, "Pending/interrupted older-history scan must not report completion")
-        XCTAssertEqual(state.pendingRange, PhotoRangeSpec.newOnly, "Must preserve pendingRange=.newOnly when !scanCompleted")
+        XCTAssertEqual(state.pendingInitialRange, PhotoRangeSpec.newOnly, "Must preserve pendingInitialRange=.newOnly when !scanCompleted")
+        XCTAssertNil(state.pendingRange, "Automatic future-only default must never set explicit pendingRange")
         XCTAssertTrue(state.needsWalkBeforeFullScan)
         XCTAssertFalse(state.canRunFullScan, "Must NOT run buildFullScan before a complete walk populates old photos")
         XCTAssertTrue(state.buildChanges(folderID: "photos-1", completeListing: true).isEmpty, "Must emit 0 scan/changes while walk-gated")
@@ -411,10 +412,12 @@ final class FolderPhotoSyncTests: XCTestCase {
             folderID: "photos-1", displayName: "Photos", interpretation: .mixed,
             keepOriginals: false, paused: false, facet: nil
         ))
-        XCTAssertEqual(cfg.range, PhotoRangeSpec.newOnly)
+        XCTAssertEqual(cfg.initialRange, PhotoRangeSpec.newOnly)
+        XCTAssertNil(cfg.range)
         XCTAssertNil(cfg.widenRange)
+        XCTAssertNil(cfg.paused)
         state.markConfigured(status: uncoveredStatus)
-        XCTAssertTrue(state.olderPhotoHistoryScanned, "Derived true once older-file metadata scan + range=none completes")
+        XCTAssertTrue(state.olderPhotoHistoryScanned, "Derived true once older-file metadata scan + initial_range=none completes")
 
         // Canceling the journal range picker preserves the completed scan result and leaves older pixels on device.
         state.hydrateStatus(uncoveredStatus)
@@ -572,5 +575,72 @@ final class FolderPhotoSyncTests: XCTestCase {
         XCTAssertNil(outbox.staged.first(where: { $0.assetID == "cloud-only" })?.senderOriginalSHA256)
         XCTAssertNil(outbox.staged.first(where: { $0.assetID == "bad-hex" })?.senderOriginalSHA256)
         XCTAssertEqual(media.originalDigestCalls, ["local-ok", "cloud-only", "bad-hex"])
+    }
+
+    func testPre027PendingRangeNoneMigratesToInitialRangeWhileExplicitRangeStaysExplicit() throws {
+        // Pre-0.2.7 persisted automatic bootstrap (`pending_range: "none"`, `history_unlock_generation: 0`)
+        // must migrate to conditional `pendingInitialRange = .newOnly` so upgrade retries never overwrite
+        // a range already saved in the journal.
+        let legacyAutoJSON = Data("""
+        {
+          "schema": 1,
+          "next_seq": 2,
+          "items": {},
+          "rejected_headers": {},
+          "pre_opt_in_excluded": [{"rel_path": "old.jpg"}],
+          "scan_completed": true,
+          "needs_full_scan": false,
+          "needs_walk_before_full_scan": false,
+          "bootstrap_zero_scan_pending": false,
+          "older_photo_history_scan_requested": false,
+          "config_dirty": true,
+          "pending_range": "none",
+          "history_unlock_generation": 0,
+          "pending_removed_ids": [],
+          "pending_wanted": {}
+        }
+        """.utf8)
+        let migrated = FolderPhotoSyncState.fromJSONData(legacyAutoJSON)
+        XCTAssertEqual(migrated.pendingInitialRange, .newOnly)
+        XCTAssertNil(migrated.pendingRange)
+        let migratedCfg = try XCTUnwrap(migrated.buildConfigure(
+            folderID: "f-legacy", displayName: "Legacy", interpretation: .mixed,
+            keepOriginals: false, paused: false, facet: nil
+        ))
+        XCTAssertEqual(migratedCfg.initialRange, .newOnly)
+        XCTAssertNil(migratedCfg.range)
+        XCTAssertNil(migratedCfg.paused)
+        XCTAssertNil(migratedCfg.keepOriginals)
+        XCTAssertNil(migratedCfg.interpretation)
+
+        // Explicit programmatic `unlockHistory(range: .all)` (`history_unlock_generation > 0`) stays explicit.
+        let explicitJSON = Data("""
+        {
+          "schema": 1,
+          "next_seq": 2,
+          "items": {},
+          "rejected_headers": {},
+          "pre_opt_in_excluded": [],
+          "scan_completed": true,
+          "needs_full_scan": false,
+          "needs_walk_before_full_scan": false,
+          "bootstrap_zero_scan_pending": false,
+          "older_photo_history_scan_requested": false,
+          "config_dirty": true,
+          "pending_range": "all",
+          "history_unlock_generation": 1,
+          "pending_removed_ids": [],
+          "pending_wanted": {}
+        }
+        """.utf8)
+        let explicit = FolderPhotoSyncState.fromJSONData(explicitJSON)
+        XCTAssertNil(explicit.pendingInitialRange)
+        XCTAssertEqual(explicit.pendingRange, .all)
+        let explicitCfg = try XCTUnwrap(explicit.buildConfigure(
+            folderID: "f-explicit", displayName: "Explicit", interpretation: .mixed,
+            keepOriginals: false, paused: false, facet: nil
+        ))
+        XCTAssertNil(explicitCfg.initialRange)
+        XCTAssertEqual(explicitCfg.range, .all)
     }
 }

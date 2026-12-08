@@ -415,6 +415,45 @@ final class FolderPhotoContractTests: XCTestCase {
         XCTAssertEqual(cfgReq.method, "POST")
         XCTAssertEqual(cfgReq.path, FolderPhotoWire.configurePath)
 
+        // Automatic conditional initial_range="none" serializes strictly as "initial_range" and omits
+        // range, widen_range, and paused.
+        let initialReq = try FolderPhotoWire.configureRequest(FolderPhotoConfigureRequest(
+            folderID: "photos-1",
+            initialRange: .newOnly
+        ))
+        let initialObj = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(initialReq.body)) as? [String: Any])
+        XCTAssertEqual(initialObj["folder_id"] as? String, "photos-1")
+        XCTAssertEqual(initialObj["initial_range"] as? String, "none")
+        XCTAssertNil(initialObj["range"])
+        XCTAssertNil(initialObj["widen_range"])
+        XCTAssertNil(initialObj["paused"])
+
+        // Older pre-15.10.0 journal fallback: when `initial_range: "none"` is ignored on an existing
+        // opted-in folder with held-out history, `substate == "choose"` must keep explicit journal
+        // review open (`showsChooseInitialRangeInJournal == true`) alongside `showsScanOlderPhotosAction`.
+        let olderChooseStatus = FolderPhotoStatusSummary(status: PhotoCollectionStatus(
+            collection: .folder(deviceCID: "cid-apple-1", folderID: "photos-1"),
+            state: "setting_up",
+            substate: "choose",
+            upgradeState: .sharedPhotoPathActive,
+            counts: PhotoCollectionCounts(scannedTotal: 0, selected: 0, inJournal: 0, available: 0),
+            historyEstimates: [:]
+        ))
+        let olderChoosePolicy = FolderPhotoControlsPolicy(
+            folderID: "photos-1",
+            folderPhotosCapabilityListed: true,
+            isSetup: false,
+            kindsPhotosEnabled: true,
+            photoPathOptedIn: true,
+            photoHistoryOptedIn: false,
+            hasHeldOutPhotoHistory: true,
+            olderPhotoHistoryScanned: false,
+            photoStatus: olderChooseStatus
+        )
+        XCTAssertTrue(olderChoosePolicy.showsChooseInitialRangeInJournal)
+        XCTAssertTrue(olderChoosePolicy.showsReviewOlderPhotosInJournal)
+        XCTAssertTrue(olderChoosePolicy.showsScanOlderPhotosAction)
+
         let ncReq = try FolderPhotoWire.nonCopyRequest(PhotoNonCopyReport(
             collection: .folder(deviceCID: "cid-1", folderID: "photos-1"),
             candidateID: "cand-1",

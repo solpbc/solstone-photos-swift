@@ -383,11 +383,31 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     /// opted-in folder; cleared when `status.isPhotoHistoryOptedIn` becomes `true`, or on
     /// `optInExistingFolder`, `prepareNewFolderSetup`, or `restartSetup`.
     public var olderPhotoHistoryScanRequested: Bool
-    public var configDirty: Bool
+    /// Per-field local dirty flags so explicit changes to one setting emit ONLY that field on
+    /// `POST .../configure` and never overwrite unrelated settings saved in the journal dashboard.
+    public var interpretationDirty: Bool
+    public var keepOriginalsDirty: Bool
+    public var pausedDirty: Bool
+    public var facetDirty: Bool
+    public var displayNameDirty: Bool
+    /// Convenience view of whether any per-field local setting is dirty. Setting to `false` clears
+    /// all five per-field dirty flags; setting to `true` is avoided in favor of the targeted
+    /// `mark*Dirty()` helpers so unrelated journal settings are never overwritten.
+    public var hasDirtyConfigFields: Bool {
+        self.interpretationDirty
+            || self.keepOriginalsDirty
+            || self.pausedDirty
+            || self.facetDirty
+            || self.displayNameDirty
+    }
+    /// Automatic future-only default (`"none"` only), serialized exclusively as `initial_range: "none"`.
+    /// Distinct from explicit `pendingRange` so delayed setup or lost-response retries never overwrite
+    /// a range already confirmed in the journal dashboard.
+    public var pendingInitialRange: PhotoRangeSpec?
     public var pendingRange: PhotoRangeSpec?
     public var pendingWidenRange: PhotoRangeSpec?
     /// Monotonic counter incremented exclusively by `unlockHistory(range:)` so concurrent
-    /// merge logic can distinguish a fresh history unlock from a pre-commit bootstrap `pendingRange`.
+    /// merge logic can distinguish a fresh history unlock from a pre-commit bootstrap `pendingInitialRange`.
     public var historyUnlockGeneration: UInt64
     public var pendingRemovedIDs: Set<String>
     public var pendingWanted: [String: FolderPhotoPendingWantedLease]
@@ -402,14 +422,16 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
 
     /// Derived completion flag: `true` ONLY after an existing folder's older-file metadata scan
     /// has actually completed (`scanCompleted && !needsFullScan && !needsWalkBeforeFullScan &&
-    /// !hasHeldOutPhotoHistory && pendingRange == nil`). Interrupted, pending, or failed scans
-    /// never report completion; canceling the journal range picker preserves the completed scan.
+    /// !hasHeldOutPhotoHistory && pendingInitialRange == nil && pendingRange == nil`). Interrupted,
+    /// pending, or failed scans never report completion; canceling the journal range picker preserves
+    /// the completed scan.
     public var olderPhotoHistoryScanned: Bool {
         self.olderPhotoHistoryScanRequested
             && self.scanCompleted
             && !self.needsFullScan
             && !self.needsWalkBeforeFullScan
             && !self.hasHeldOutPhotoHistory
+            && self.pendingInitialRange == nil
             && self.pendingRange == nil
     }
 
@@ -424,7 +446,12 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         case needsWalkBeforeFullScan = "needs_walk_before_full_scan"
         case bootstrapZeroScanPending = "bootstrap_zero_scan_pending"
         case olderPhotoHistoryScanRequested = "older_photo_history_scan_requested"
-        case configDirty = "config_dirty"
+        case interpretationDirty = "interpretation_dirty"
+        case keepOriginalsDirty = "keep_originals_dirty"
+        case pausedDirty = "paused_dirty"
+        case facetDirty = "facet_dirty"
+        case displayNameDirty = "display_name_dirty"
+        case pendingInitialRange = "pending_initial_range"
         case pendingRange = "pending_range"
         case pendingWidenRange = "pending_widen_range"
         case historyUnlockGeneration = "history_unlock_generation"
@@ -448,7 +475,12 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsWalkBeforeFullScan = false
         self.bootstrapZeroScanPending = false
         self.olderPhotoHistoryScanRequested = false
-        self.configDirty = true
+        self.interpretationDirty = false
+        self.keepOriginalsDirty = false
+        self.pausedDirty = false
+        self.facetDirty = false
+        self.displayNameDirty = false
+        self.pendingInitialRange = nil
         self.pendingRange = nil
         self.pendingWidenRange = nil
         self.historyUnlockGeneration = 0
@@ -475,10 +507,25 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.bootstrapZeroScanPending = try c.decodeIfPresent(Bool.self, forKey: .bootstrapZeroScanPending) ?? false
         self.olderPhotoHistoryScanRequested = try c.decodeIfPresent(Bool.self, forKey: .olderPhotoHistoryScanRequested)
             ?? (try legacy.decodeIfPresent(Bool.self, forKey: .olderPhotoHistoryScanned) ?? false)
-        self.configDirty = try c.decodeIfPresent(Bool.self, forKey: .configDirty) ?? true
-        self.pendingRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .pendingRange)
+        self.interpretationDirty = try c.decodeIfPresent(Bool.self, forKey: .interpretationDirty) ?? false
+        self.keepOriginalsDirty = try c.decodeIfPresent(Bool.self, forKey: .keepOriginalsDirty) ?? false
+        self.pausedDirty = try c.decodeIfPresent(Bool.self, forKey: .pausedDirty) ?? false
+        self.facetDirty = try c.decodeIfPresent(Bool.self, forKey: .facetDirty) ?? false
+        self.displayNameDirty = try c.decodeIfPresent(Bool.self, forKey: .displayNameDirty) ?? false
+        let decodedHistoryGen = try c.decodeIfPresent(UInt64.self, forKey: .historyUnlockGeneration) ?? 0
+        var decodedInitialRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .pendingInitialRange)
+        var decodedRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .pendingRange)
+        // Migrate pre-0.2.7 automatic future-only bootstrap (`pending_range: "none"` with
+        // `history_unlock_generation == 0`) to conditional `pendingInitialRange = .newOnly` so an
+        // upgraded client's delayed retry never overwrites a range or settings confirmed in the journal.
+        if decodedInitialRange == nil && decodedRange == .newOnly && decodedHistoryGen == 0 {
+            decodedInitialRange = .newOnly
+            decodedRange = nil
+        }
+        self.pendingInitialRange = decodedInitialRange
+        self.pendingRange = decodedRange
         self.pendingWidenRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .pendingWidenRange)
-        self.historyUnlockGeneration = try c.decodeIfPresent(UInt64.self, forKey: .historyUnlockGeneration) ?? 0
+        self.historyUnlockGeneration = decodedHistoryGen
         self.pendingRemovedIDs = try c.decodeIfPresent(Set<String>.self, forKey: .pendingRemovedIDs) ?? []
         self.pendingWanted = try c.decodeIfPresent([String: FolderPhotoPendingWantedLease].self, forKey: .pendingWanted) ?? [:]
         self.recognizedExport = try c.decodeIfPresent(PhotoRecognizedExportHint.self, forKey: .recognizedExport)
@@ -539,14 +586,38 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.olderPhotoHistoryScanRequested = false
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = false
-        self.configDirty = true
+        self.clearDirtyConfigFields()
+        self.pendingInitialRange = nil
         self.pendingRange = nil
         self.pendingWidenRange = nil
     }
 
+    public mutating func markInterpretationDirty() { self.interpretationDirty = true }
+    public mutating func markKeepOriginalsDirty() { self.keepOriginalsDirty = true }
+    public mutating func markPausedDirty() { self.pausedDirty = true }
+    public mutating func markFacetDirty() { self.facetDirty = true }
+    public mutating func markDisplayNameDirty() { self.displayNameDirty = true }
+
+    public mutating func clearDirtyConfigFields() {
+        self.interpretationDirty = false
+        self.keepOriginalsDirty = false
+        self.pausedDirty = false
+        self.facetDirty = false
+        self.displayNameDirty = false
+    }
+
+    public mutating func mergeDirtyConfigFields(from other: FolderPhotoSyncState) {
+        if other.interpretationDirty { self.interpretationDirty = true }
+        if other.keepOriginalsDirty { self.keepOriginalsDirty = true }
+        if other.pausedDirty { self.pausedDirty = true }
+        if other.facetDirty { self.facetDirty = true }
+        if other.displayNameDirty { self.displayNameDirty = true }
+    }
+
     /// Opts an existing configured folder into the shared photo path for future arrivals only.
     /// Captures `(relPath, inode)` of every pre-existing file so renames cannot leak excluded
-    /// files into `scan/changes`, and schedules a 0-item bootstrap scan + `configure(range: "none")`.
+    /// files into `scan/changes`, and schedules a 0-item bootstrap scan + conditional
+    /// `configure(initial_range: "none")`.
     public mutating func optInExistingFolder(existing: [(relPath: String, inode: FolderPhotoInode?)]) {
         var seen = Set<String>()
         self.preOptInExcluded.removeAll()
@@ -561,19 +632,20 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.needsWalkBeforeFullScan = false
         self.bootstrapZeroScanPending = true
         self.olderPhotoHistoryScanRequested = false
-        self.configDirty = true
-        self.pendingRange = .newOnly
+        self.clearDirtyConfigFields()
+        self.pendingInitialRange = .newOnly
+        self.pendingRange = nil
         self.pendingWidenRange = nil
     }
 
     /// Clears held-out pre-opt-in exclusions on an existing opted-in folder and triggers a
-    /// **metadata-only** full scan while keeping `chosen_range = "none"` (zero older photos leased).
+    /// **metadata-only** full scan while keeping any journal range untouched (zero older photos leased).
     ///
     /// Safe both before and after the initial 0-item bootstrap completes:
-    /// - Clears `bootstrapZeroScanPending` and preserves `pendingRange = .newOnly` iff `!scanCompleted`.
+    /// - Clears `bootstrapZeroScanPending` and preserves `pendingInitialRange = .newOnly` iff `!scanCompleted`.
     /// - Retains `deferredPostOptIn = true` on unsynced post-opt-in arrivals so they stay queued for
-    ///   `scan/changes` after `configure(range: "none")`, while keeping already-synced arrivals in
-    ///   `scan/batches` so the journal retains their prospective-arrival status.
+    ///   `scan/changes` after conditional `configure(initial_range: "none")`, while keeping
+    ///   already-synced arrivals in `scan/batches` so the journal retains their prospective-arrival status.
     /// - Sets persisted `needsWalkBeforeFullScan = true` so no sync tick or incomplete walk can run
     ///   `buildFullScan` before a complete walk populates `items` with the formerly excluded files.
     public mutating func scanOlderPhotoHistory() {
@@ -581,10 +653,11 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.bootstrapZeroScanPending = false
         self.olderPhotoHistoryScanRequested = true
         if !self.scanCompleted {
-            self.pendingRange = .newOnly
+            self.pendingInitialRange = .newOnly
         } else {
-            self.pendingRange = nil
+            self.pendingInitialRange = nil
         }
+        self.pendingRange = nil
         self.pendingWidenRange = nil
         for key in Array(self.items.keys) {
             if self.items[key]?.syncedRevision != nil {
@@ -593,7 +666,6 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         }
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = true
-        self.configDirty = true
     }
 
     /// Programmatically unlocks history with an explicit range (retained for programmatic/integration
@@ -606,7 +678,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         }
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = true
-        self.configDirty = true
+        self.pendingInitialRange = nil
         self.historyUnlockGeneration &+= 1
         if self.scanCompleted {
             self.pendingWidenRange = range
@@ -618,13 +690,13 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     }
 
     /// Resets server-side sync cursors on new pairing while preserving owner opt-in boundaries
-    /// and local candidate IDs.
+    /// and local candidate IDs. Leaves journal-side `keep_originals`, `interpretation`, and `paused`
+    /// untouched unless explicitly dirtied locally.
     public mutating func restartSetup() {
         self.scanCompleted = false
         self.needsFullScan = true
         self.needsWalkBeforeFullScan = false
         self.olderPhotoHistoryScanRequested = false
-        self.configDirty = true
         self.pendingRemovedIDs.removeAll()
         self.pendingWanted.removeAll()
         self.runtimeCollection = nil
@@ -1088,6 +1160,12 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         }
 
         let total = UInt64(candidates.count)
+        // Never send `keep_originals` on `scan/start`: the journal's `folder_scan_start` overwrites
+        // `state.keep_originals` whenever `Some(...)`, so sending it here would clobber H-confirmed
+        // `keep_originals` during late bootstrap, retry, rescan, or restart. New collections default
+        // `keep_originals` to `false`, and an explicit local toggle sets `keepOriginalsDirty` for
+        // `POST .../configure`. (`interpretation` is already conditional on `state.interpretation.is_none()`
+        // in the journal, so passing it on `scan/start` seeds initial setup without overwriting H.)
         let start = FolderPhotoScanStartRequest(
             folderID: folderID,
             scanID: scanID,
@@ -1098,7 +1176,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
             accessState: "authorized",
             totalItems: total,
             interpretation: interpretation,
-            keepOriginals: keepOriginals,
+            keepOriginals: nil,
             facet: facet,
             recognizedExport: self.recognizedExport
         )
@@ -1150,14 +1228,20 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         self.scanCompleted = true
         self.needsFullScan = false
         self.bootstrapZeroScanPending = false
-        if self.pendingRange == nil && self.pendingWidenRange == nil {
+        if self.pendingInitialRange == nil && self.pendingRange == nil && self.pendingWidenRange == nil {
             for key in Array(self.items.keys) {
                 self.items[key]?.deferredPostOptIn = false
             }
         }
     }
 
-    /// Builds a `POST .../configure` request when `configDirty || pendingRange != nil || pendingWidenRange != nil`.
+    /// Builds a `POST .../configure` request when any per-field dirty flag is set or any range
+    /// transition (`pendingInitialRange`, `pendingRange`, `pendingWidenRange`) is queued.
+    /// - Automatic future-only defaults serialize strictly as `initial_range: "none"` and never emit
+    ///   `range` or `widen_range`; mutual exclusion ensures at most one range field is ever sent.
+    /// - Only explicitly dirtied fields (`interpretation`, `keep_originals`, `paused`, `facet`,
+    ///   `display_name`) are serialized, so a delayed bootstrap, retry, restart, or single-field edit
+    ///   never overwrites unrelated settings saved in the journal dashboard.
     public func buildConfigure(
         folderID: String,
         displayName: String,
@@ -1167,25 +1251,48 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         facet: String?
     ) -> FolderPhotoConfigureRequest? {
         guard self.scanCompleted, !self.needsFullScan else { return nil }
-        guard self.configDirty || self.pendingRange != nil || self.pendingWidenRange != nil else { return nil }
+        let explicitRange = self.pendingRange
+        let explicitWiden = explicitRange == nil ? self.pendingWidenRange : nil
+        let autoInitial: PhotoRangeSpec? = (explicitRange == nil && explicitWiden == nil && self.pendingInitialRange == .newOnly)
+            ? .newOnly
+            : nil
+        guard self.hasDirtyConfigFields || autoInitial != nil || explicitRange != nil || explicitWiden != nil else {
+            return nil
+        }
         return FolderPhotoConfigureRequest(
             folderID: folderID,
-            displayName: displayName,
-            interpretation: interpretation,
-            keepOriginals: keepOriginals,
-            range: self.pendingRange,
-            widenRange: self.pendingWidenRange,
-            paused: paused,
+            displayName: self.displayNameDirty ? displayName : nil,
+            interpretation: self.interpretationDirty ? interpretation : nil,
+            keepOriginals: self.keepOriginalsDirty ? keepOriginals : nil,
+            initialRange: autoInitial,
+            range: explicitRange,
+            widenRange: explicitWiden,
+            paused: self.pausedDirty ? paused : nil,
             turnOff: false,
-            facet: facet
+            facet: self.facetDirty ? facet : nil
         )
     }
 
-    public mutating func markConfigured(status: PhotoCollectionStatus) {
+    public mutating func markConfigured(
+        status: PhotoCollectionStatus,
+        sentRequest: FolderPhotoConfigureRequest? = nil
+    ) {
         self.hydrateStatus(status)
-        self.configDirty = false
-        self.pendingRange = nil
-        self.pendingWidenRange = nil
+        if let sentRequest {
+            if sentRequest.displayName != nil { self.displayNameDirty = false }
+            if sentRequest.interpretation != nil { self.interpretationDirty = false }
+            if sentRequest.keepOriginals != nil { self.keepOriginalsDirty = false }
+            if sentRequest.paused != nil { self.pausedDirty = false }
+            if sentRequest.facet != nil || self.facetDirty { self.facetDirty = false }
+            if sentRequest.initialRange != nil { self.pendingInitialRange = nil }
+            if sentRequest.range != nil { self.pendingRange = nil }
+            if sentRequest.widenRange != nil { self.pendingWidenRange = nil }
+        } else {
+            self.clearDirtyConfigFields()
+            self.pendingInitialRange = nil
+            self.pendingRange = nil
+            self.pendingWidenRange = nil
+        }
         for key in Array(self.items.keys) {
             self.items[key]?.deferredPostOptIn = false
         }
@@ -1205,6 +1312,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
               !self.needsFullScan,
               !self.needsWalkBeforeFullScan,
               !self.bootstrapZeroScanPending,
+              self.pendingInitialRange == nil,
               self.pendingRange == nil
         else { return [] }
 
@@ -1571,9 +1679,29 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
     /// - `ack.collection` matches `runtimeCollection` (if hydrated), AND
     /// - `ack.wantedRevision` matches the active lease's `wantedRevision`.
     /// Returns `true` iff a pending lease was released.
+    /// Applies a validated `PixelReceiptAck`, releasing the matching `pendingWanted` lease ONLY
+    /// when `collection`, `candidateID`, and `wantedRevision` match the upload (and `runtimeCollection`
+    /// when hydrated) and `clientClass` is `.delivered` or `.notWanted`.
+    /// Does not require `ack.rendition` to match the uploaded rendition so journal dedup preserving
+    /// an already-retained canonical rendition (e.g. `original` retained when uploading `preview_512`)
+    /// still settles cleanly.
     @discardableResult
-    public mutating func applyPixelReceiptAck(_ ack: PhotoPixelReceiptAck) -> Bool {
+    public mutating func applyPixelReceiptAck(
+        _ ack: PhotoPixelReceiptAck,
+        expectedCollection: PhotoCollectionRef? = nil,
+        expectedCandidateID: String? = nil,
+        expectedWantedRevision: String? = nil
+    ) -> Bool {
+        if let expectedCollection, ack.collection != expectedCollection {
+            return false
+        }
         if let runtime = self.runtimeCollection, runtime != ack.collection {
+            return false
+        }
+        if let expectedCandidateID, ack.candidateID != expectedCandidateID {
+            return false
+        }
+        if let expectedWantedRevision, ack.wantedRevision != expectedWantedRevision {
             return false
         }
         guard ack.clientClass.releasesPendingPixel else {

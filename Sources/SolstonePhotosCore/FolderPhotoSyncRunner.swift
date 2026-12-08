@@ -296,7 +296,7 @@ public nonisolated enum FolderPhotoSyncRunner {
             }
         }
 
-        // 3. Pending configure (`interpretation`, `keep_originals`, `paused`, `facet`, bootstrap `range = "none"`).
+        // 3. Pending configure (`interpretation`, `keep_originals`, `paused`, `facet`, conditional `initial_range = "none"`).
         if let cfgPolicy = await host.livePolicy(), cfgPolicy.canSyncMetadata {
             guard await Self.mergeConcurrentMutations(
                 into: &state,
@@ -317,7 +317,7 @@ public nonisolated enum FolderPhotoSyncRunner {
                 switch await transport.postConfigure(cfg) {
                 case .ok(let status):
                     guard let afterCfg = await host.livePolicy(), afterCfg.canSyncMetadata else { return }
-                    state.markConfigured(status: status)
+                    state.markConfigured(status: status, sentRequest: cfg)
                     guard await Self.mergeConcurrentMutations(
                         into: &state,
                         currentPolicy: afterCfg,
@@ -327,9 +327,6 @@ public nonisolated enum FolderPhotoSyncRunner {
                         seenHistoryUnlockGeneration: &seenHistoryUnlockGeneration,
                         host: host
                     ) else { return }
-                    if afterCfg.configGeneration != cfgPolicy.configGeneration {
-                        state.configDirty = true
-                    }
                     guard await host.commitState(state, status: status) else { return }
                 case .disabled:
                     await host.markFolderPhotosDisabled(); return
@@ -570,7 +567,13 @@ public nonisolated enum FolderPhotoSyncRunner {
                 )
                 switch uploadResult {
                 case .ack(let ack):
-                    let released = state.applyPixelReceiptAck(ack)
+                    let released = (metaPhoto.assetID == cid)
+                        && state.applyPixelReceiptAck(
+                            ack,
+                            expectedCollection: metaPhoto.collection,
+                            expectedCandidateID: cid,
+                            expectedWantedRevision: metaPhoto.wantedRevision
+                        )
                     if released && downloadedFromCloud {
                         await host.releaseCloudDownload(relativePath: relPath, sizeBytes: sizeBytes, mtimeMs: mtimeMs)
                     }
@@ -650,12 +653,10 @@ public nonisolated enum FolderPhotoSyncRunner {
         }
         let configGenChanged = currentPolicy.configGeneration != seenConfigGeneration
         if configGenChanged {
-            if concurrent.configDirty {
-                state.configDirty = true
-            }
+            state.mergeDirtyConfigFields(from: concurrent)
             seenConfigGeneration = currentPolicy.configGeneration
-        } else if !justConsumedConfig && concurrent.configDirty {
-            state.configDirty = true
+        } else if !justConsumedConfig {
+            state.mergeDirtyConfigFields(from: concurrent)
         }
         if concurrent.olderPhotoHistoryScanRequested && !seenOlderScanRequested {
             state.scanOlderPhotoHistory()

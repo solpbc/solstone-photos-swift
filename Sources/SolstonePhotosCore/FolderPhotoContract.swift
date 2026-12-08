@@ -1209,7 +1209,6 @@ public nonisolated struct FolderPhotoControlsPolicy: Equatable, Sendable {
         let showChooseInitial = sharedControls
             && !isSetup
             && photoPathOptedIn
-            && !hasHeldOutPhotoHistory
             && awaitingChoice
 
         let showOlderScanned = sharedControls
@@ -1622,6 +1621,11 @@ public nonisolated struct FolderPhotoConfigureRequest: Codable, Equatable, Senda
     public var displayName: String?
     public var interpretation: FolderPhotoInterpretation?
     public var keepOriginals: Bool?
+    /// Automatic future-only setup default (`"none"` only, OpenAPI 15.10.0+).
+    /// Under the journal collection lock this sets `"none"` ONLY when no range has been chosen yet
+    /// and never overwrites an existing choice or unpauses the collection. Older journals ignore
+    /// this field and leave explicit review available.
+    public var initialRange: PhotoRangeSpec?
     public var range: PhotoRangeSpec?
     public var widenRange: PhotoRangeSpec?
     public var paused: Bool?
@@ -1635,6 +1639,7 @@ public nonisolated struct FolderPhotoConfigureRequest: Codable, Equatable, Senda
         displayName: String? = nil,
         interpretation: FolderPhotoInterpretation? = nil,
         keepOriginals: Bool? = nil,
+        initialRange: PhotoRangeSpec? = nil,
         range: PhotoRangeSpec? = nil,
         widenRange: PhotoRangeSpec? = nil,
         paused: Bool? = nil,
@@ -1647,6 +1652,7 @@ public nonisolated struct FolderPhotoConfigureRequest: Codable, Equatable, Senda
         self.displayName = displayName
         self.interpretation = interpretation
         self.keepOriginals = keepOriginals
+        self.initialRange = initialRange
         self.range = range
         self.widenRange = widenRange
         self.paused = paused
@@ -1661,6 +1667,7 @@ public nonisolated struct FolderPhotoConfigureRequest: Codable, Equatable, Senda
         case displayName = "display_name"
         case interpretation
         case keepOriginals = "keep_originals"
+        case initialRange = "initial_range"
         case range
         case widenRange = "widen_range"
         case paused

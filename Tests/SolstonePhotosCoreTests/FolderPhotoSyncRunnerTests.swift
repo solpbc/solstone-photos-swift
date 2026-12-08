@@ -62,10 +62,12 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
                 return self.onPrepare
             }
             if let hook { await hook() }
+            let wantedRev = state.pendingWanted[candidateID]?.item.wantedRevision ?? "w-1"
+            let relPath = state.items[candidateID]?.relPath ?? "a.jpg"
             let meta = MetaPhotoUpload(
                 assetID: candidateID,
-                collection: .folder(deviceCID: "cid-1", folderID: "f-1"),
-                wantedRevision: "w-1",
+                collection: state.runtimeCollection ?? .folder(deviceCID: "cid-1", folderID: "f-1"),
+                wantedRevision: wantedRev,
                 deliveryMode: .preview512,
                 renditionKind: .preview
             )
@@ -76,7 +78,7 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
                     bytes: Data([0xFF, 0xD8, 0xFF, 0xD9]),
                     metaPhoto: meta,
                     capturedAt: "2026-07-14T10:00:00Z",
-                    relativePath: "a.jpg",
+                    relativePath: relPath,
                     sizeBytes: 100,
                     mtimeMs: 1000,
                     downloadedFromCloud: true
@@ -100,9 +102,13 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
     private final class MockRunnerTransport: FolderPhotoSyncTransport, @unchecked Sendable {
         private let lock = NSLock()
         var wantedResponse: FolderPhotoWantedResponse
-        var onWanted: (() async -> Void)?
-        var onConfigure: (() async -> Void)?
+        var onWanted: (@Sendable () async -> Void)?
+        var onConfigure: (@Sendable () async -> Void)?
+        var configureResponder: (@Sendable (FolderPhotoConfigureRequest) async -> FolderPhotoRouteOutcome<PhotoCollectionStatus>)?
+        var statusResponder: (@Sendable (String) async -> FolderPhotoRouteOutcome<FolderPhotoStatusResponse>)?
+        var uploadResponder: (@Sendable (MetaPhotoUpload) async -> FolderPhotoPixelUploadOutcome)?
         var uploadCount = 0
+        var scanStartRequests: [FolderPhotoScanStartRequest] = []
         var configureRequests: [FolderPhotoConfigureRequest] = []
 
         init(folderID: String, candidateID: String) {
@@ -134,7 +140,8 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         }
 
         func postScanStart(_ request: FolderPhotoScanStartRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanStartResponse> {
-            .ok(FolderPhotoScanStartResponse(ok: true, collection: .folder(deviceCID: "cid-1", folderID: request.folderID)))
+            self.lock.withLock { self.scanStartRequests.append(request) }
+            return .ok(FolderPhotoScanStartResponse(ok: true, collection: .folder(deviceCID: "cid-1", folderID: request.folderID)))
         }
         func postScanBatch(_ request: FolderPhotoScanBatchRequest) async -> FolderPhotoRouteOutcome<FolderPhotoScanBatchResponse> {
             .ok(FolderPhotoScanBatchResponse(ok: true, accepted: request.candidates.count))
@@ -149,10 +156,14 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
             self.lock.withLock { self.configureRequests.append(request) }
             let hook = self.lock.withLock { self.onConfigure }
             if let hook { await hook() }
+            let responder = self.lock.withLock { self.configureResponder }
+            if let responder { return await responder(request) }
             return .ok(self.status(folderID: request.folderID))
         }
         func fetchStatus(folderID: String) async -> FolderPhotoRouteOutcome<FolderPhotoStatusResponse> {
-            .ok(FolderPhotoStatusResponse(ok: true, status: self.status(folderID: folderID)))
+            let responder = self.lock.withLock { self.statusResponder }
+            if let responder { return await responder(folderID) }
+            return .ok(FolderPhotoStatusResponse(ok: true, status: self.status(folderID: folderID)))
         }
         func fetchWanted(folderID: String, limit: Int) async -> FolderPhotoRouteOutcome<FolderPhotoWantedResponse> {
             let hook = self.lock.withLock { self.onWanted }
@@ -171,6 +182,8 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         ) async -> FolderPhotoPixelUploadOutcome {
             guard await isCurrent() else { return .transient }
             self.lock.withLock { self.uploadCount += 1 }
+            let responder = self.lock.withLock { self.uploadResponder }
+            if let responder { return await responder(metaPhoto) }
             return .ack(PhotoPixelReceiptAck(
                 collection: metaPhoto.collection,
                 candidateID: metaPhoto.assetID,
@@ -185,7 +198,7 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         var state = FolderPhotoSyncState()
         state.scanCompleted = true
         state.needsFullScan = false
-        state.configDirty = false
+        state.clearDirtyConfigFields()
         state.hydrateCollection(.folder(deviceCID: "cid-1", folderID: "f-1"))
         let cid = "cand-1"
         let cand = FolderPhotoCandidate(candidateID: cid, itemID: "item-1", relativePath: "a.jpg")
@@ -286,10 +299,14 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
 
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
         XCTAssertEqual(transport.configureRequests.count, 1)
-        XCTAssertEqual(transport.configureRequests.first?.range, .newOnly)
-        XCTAssertEqual(host.persistedState?.hasHeldOutPhotoHistory, true, "Bootstrap configure(range: none) must keep pre-opt-in files held out")
+        XCTAssertEqual(transport.configureRequests.first?.initialRange, .newOnly)
+        XCTAssertNil(transport.configureRequests.first?.range, "Automatic future-only setup must never serialize as range=none")
+        XCTAssertNil(transport.configureRequests.first?.widenRange)
+        XCTAssertNil(transport.configureRequests.first?.paused, "Automatic future-only setup must never send paused: false")
+        XCTAssertEqual(host.persistedState?.hasHeldOutPhotoHistory, true, "Bootstrap configure(initial_range: none) must keep pre-opt-in files held out")
         XCTAssertEqual(host.persistedState?.olderPhotoHistoryScanned, false)
-        XCTAssertEqual(host.persistedState?.configDirty, false, "Clean bootstrap configure must clear configDirty")
+        XCTAssertEqual(host.persistedState?.hasDirtyConfigFields, false, "Clean bootstrap configure must keep dirty config flags clear")
+        XCTAssertNil(host.persistedState?.pendingInitialRange)
         XCTAssertNil(host.persistedState?.pendingRange)
 
         // Second pass with no owner changes must NOT send a redundant configure.
@@ -312,11 +329,11 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
             wanted: []
         )
         transport.onConfigure = {
-            // Owner toggles keepOriginals while bootstrap configure(range: "none") is in flight.
-            // Disk still holds the pre-commit pendingRange == .newOnly; this must NOT be mistaken
+            // Owner toggles keepOriginals while bootstrap configure(initial_range: "none") is in flight.
+            // Disk still holds the pre-commit pendingInitialRange == .newOnly; this must NOT be mistaken
             // for an unlockHistory() call.
             if var disk = host.persistedState {
-                disk.configDirty = true
+                disk.markKeepOriginalsDirty()
                 host.persistedState = disk
             }
             host.policy = FolderPhotoLivePolicy(
@@ -329,15 +346,21 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
 
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
         XCTAssertEqual(host.persistedState?.hasHeldOutPhotoHistory, true)
-        XCTAssertEqual(host.persistedState?.configDirty, true, "Concurrent keepOriginals change must remain dirty for next pass")
+        XCTAssertEqual(host.persistedState?.keepOriginalsDirty, true, "Concurrent keepOriginals change must remain dirty for next pass")
+        XCTAssertEqual(host.persistedState?.interpretationDirty, false)
+        XCTAssertEqual(host.persistedState?.pausedDirty, false)
+        XCTAssertNil(host.persistedState?.pendingInitialRange)
         XCTAssertNil(host.persistedState?.pendingRange)
 
         await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
         XCTAssertEqual(transport.configureRequests.count, 2)
         XCTAssertEqual(transport.configureRequests.last?.keepOriginals, true)
+        XCTAssertNil(transport.configureRequests.last?.interpretation, "Single-field keepOriginals edit must omit unrelated interpretation")
+        XCTAssertNil(transport.configureRequests.last?.paused, "Single-field keepOriginals edit must omit unrelated paused")
+        XCTAssertNil(transport.configureRequests.last?.initialRange)
         XCTAssertNil(transport.configureRequests.last?.range)
         XCTAssertEqual(host.persistedState?.hasHeldOutPhotoHistory, true)
-        XCTAssertEqual(host.persistedState?.configDirty, false)
+        XCTAssertEqual(host.persistedState?.hasDirtyConfigFields, false)
     }
 
     func testConcurrentUnlockHistoryDuringConfigurePropagatesUnlockGeneration() async {
@@ -372,5 +395,516 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         XCTAssertEqual(host.persistedState?.pendingWidenRange, .all)
         XCTAssertEqual(host.persistedState?.needsFullScan, true)
         XCTAssertEqual(host.persistedState?.needsWalkBeforeFullScan, true)
+    }
+
+    func testAutomaticInitialRangeHFirstAndLostResponseRetryPreserveSavedRange() async throws {
+        // Stateful 15.10.0 journal simulator enforcing lock-atomic conditional `initial_range: "none"`
+        // AND journal `folder_scan_start` / `folder_configure` semantics for keep_originals, interpretation, and paused.
+        final class FakeJournal1510: @unchecked Sendable {
+            private let lock = NSLock()
+            var chosenRange: String? = nil
+            var chosenAtTick: Int? = nil
+            var paused = false
+            var keepOriginals = false
+            var interpretation: FolderPhotoInterpretation? = nil
+            var tick = 0
+            var dropNextConfigureReply = false
+
+            func hChoose(
+                range: String,
+                pause: Bool,
+                keepOriginals: Bool = false,
+                interpretation: FolderPhotoInterpretation? = nil
+            ) {
+                self.lock.withLock {
+                    self.tick += 1
+                    self.chosenRange = range
+                    self.chosenAtTick = self.tick
+                    self.paused = pause
+                    self.keepOriginals = keepOriginals
+                    if let interpretation { self.interpretation = interpretation }
+                }
+            }
+
+            func applyScanStart(_ req: FolderPhotoScanStartRequest) {
+                self.lock.withLock {
+                    if self.interpretation == nil, let interp = req.interpretation {
+                        self.interpretation = interp
+                    }
+                    if let ko = req.keepOriginals {
+                        self.keepOriginals = ko
+                    }
+                }
+            }
+
+            func status(folderID: String) -> PhotoCollectionStatus {
+                self.lock.withLock {
+                    self.statusUnlocked(folderID: folderID)
+                }
+            }
+
+            func applyConfigure(_ req: FolderPhotoConfigureRequest) -> FolderPhotoRouteOutcome<PhotoCollectionStatus> {
+                let (shouldDrop, status) = self.lock.withLock { () -> (Bool, PhotoCollectionStatus) in
+                    if let interp = req.interpretation {
+                        self.interpretation = interp
+                    }
+                    if let ko = req.keepOriginals {
+                        self.keepOriginals = ko
+                    }
+                    if let explicit = req.range {
+                        self.tick += 1
+                        switch explicit {
+                        case .newOnly: self.chosenRange = "none"
+                        case .days30: self.chosenRange = "30d"
+                        case .months6: self.chosenRange = "6m"
+                        case .year1: self.chosenRange = "1y"
+                        case .all: self.chosenRange = "all"
+                        case .custom: self.chosenRange = "custom"
+                        }
+                        self.chosenAtTick = self.tick
+                    } else if req.initialRange == .newOnly {
+                        if self.chosenRange == nil {
+                            self.tick += 1
+                            self.chosenRange = "none"
+                            self.chosenAtTick = self.tick
+                        }
+                    }
+                    if let p = req.paused {
+                        self.paused = p
+                    }
+                    let drop = self.dropNextConfigureReply
+                    self.dropNextConfigureReply = false
+                    return (drop, self.statusUnlocked(folderID: req.folderID))
+                }
+                return shouldDrop ? .transient : .ok(status)
+            }
+
+            private func statusUnlocked(folderID: String) -> PhotoCollectionStatus {
+                let estimates: [String: PhotoCollectionHistoryEstimate]
+                switch self.chosenRange {
+                case "30d":
+                    estimates = [
+                        "none": PhotoCollectionHistoryEstimate(covered: false),
+                        "30d": PhotoCollectionHistoryEstimate(covered: true, photos: 4),
+                        "all": PhotoCollectionHistoryEstimate(covered: false, deltaPhotos: 6, photos: 10),
+                    ]
+                case "none":
+                    estimates = [
+                        "none": PhotoCollectionHistoryEstimate(covered: true),
+                        "30d": PhotoCollectionHistoryEstimate(covered: false, deltaPhotos: 4, photos: 4),
+                    ]
+                default:
+                    estimates = [:]
+                }
+                return PhotoCollectionStatus(
+                    collection: .folder(deviceCID: "cid-1", folderID: folderID),
+                    state: self.paused ? "paused" : (self.chosenRange == nil ? "setting_up" : "on"),
+                    substate: self.chosenRange == nil ? "choose" : "steady",
+                    upgradeState: .sharedPhotoPathActive,
+                    historyEstimates: estimates
+                )
+            }
+        }
+
+        // Case A: H confirms "30d" + paused=true + keep_originals=true + personal_photo_collection
+        // BEFORE delayed automatic scan/start + configure(initial_range="none") arrives!
+        let journalA = FakeJournal1510()
+        journalA.hChoose(range: "30d", pause: true, keepOriginals: true, interpretation: .personalPhotoCollection)
+        var stateA = FolderPhotoSyncState()
+        stateA.optInExistingFolder(existing: [(relPath: "old.jpg", inode: FolderPhotoInode(device: 1, inode: 10))])
+        let policyA = FolderPhotoLivePolicy(
+            folderID: "f-hfirst", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let hostA = MockRunnerHost(policy: policyA, state: stateA)
+        let transportA = MockRunnerTransport(folderID: "f-hfirst", candidateID: "c-1")
+        transportA.wantedResponse = FolderPhotoWantedResponse(collection: .folder(deviceCID: "cid-1", folderID: "f-hfirst"), wanted: [])
+        transportA.configureResponder = { req in journalA.applyConfigure(req) }
+        transportA.statusResponder = { fid in .ok(FolderPhotoStatusResponse(ok: true, status: journalA.status(folderID: fid))) }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostA, transport: transportA)
+        let startA = try XCTUnwrap(transportA.scanStartRequests.first)
+        journalA.applyScanStart(startA)
+        let startAJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(try FolderPhotoWire.scanStartRequest(startA).body)) as? [String: Any])
+        XCTAssertNil(startAJSON["keep_originals"], "scan/start JSON must omit keep_originals so it never overwrites H")
+        XCTAssertNil(startAJSON["paused"])
+
+        XCTAssertEqual(transportA.configureRequests.count, 1)
+        let cfgA = try XCTUnwrap(transportA.configureRequests.first)
+        let cfgAJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(try FolderPhotoWire.configureRequest(cfgA).body)) as? [String: Any])
+        XCTAssertEqual(cfgAJSON["initial_range"] as? String, "none")
+        XCTAssertNil(cfgAJSON["range"])
+        XCTAssertNil(cfgAJSON["widen_range"])
+        XCTAssertNil(cfgAJSON["paused"], "Automatic bootstrap configure JSON must omit paused")
+        XCTAssertNil(cfgAJSON["keep_originals"], "Automatic bootstrap configure JSON must omit keep_originals")
+        XCTAssertNil(cfgAJSON["interpretation"], "Automatic bootstrap configure JSON must omit interpretation")
+        XCTAssertNil(cfgAJSON["display_name"])
+        XCTAssertNil(cfgAJSON["facet"])
+
+        XCTAssertEqual(journalA.chosenRange, "30d", "Delayed initial_range=none must preserve H's saved 30d range")
+        XCTAssertEqual(journalA.paused, true, "Delayed initial_range=none must never unpause H's paused collection")
+        XCTAssertEqual(journalA.keepOriginals, true, "Delayed bootstrap scan/start + configure must preserve H's keep_originals=true")
+        XCTAssertEqual(journalA.interpretation, .personalPhotoCollection, "Delayed bootstrap must preserve H's interpretation")
+        XCTAssertNil(hostA.persistedState?.pendingInitialRange)
+        XCTAssertEqual(hostA.persistedState?.lastStatus?.isPhotoHistoryOptedIn, true)
+        XCTAssertEqual(hostA.persistedState?.lastStatus?.state, "paused")
+
+        // Restart (`restartSetup`) must ALSO preserve H's range, paused, keep_originals, and interpretation!
+        if var disk = hostA.persistedState {
+            disk.restartSetup()
+            hostA.persistedState = disk
+        }
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostA, transport: transportA)
+        let restartStart = try XCTUnwrap(transportA.scanStartRequests.last)
+        journalA.applyScanStart(restartStart)
+        let restartStartJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(try FolderPhotoWire.scanStartRequest(restartStart).body)) as? [String: Any])
+        XCTAssertNil(restartStartJSON["keep_originals"], "restartSetup scan/start JSON must omit keep_originals")
+        XCTAssertEqual(transportA.configureRequests.count, 1, "restartSetup must not emit a configure that clobbers H settings")
+        XCTAssertEqual(journalA.chosenRange, "30d")
+        XCTAssertEqual(journalA.paused, true)
+        XCTAssertEqual(journalA.keepOriginals, true)
+        XCTAssertEqual(journalA.interpretation, .personalPhotoCollection)
+
+        // Case B: Lost reply on initial_range="none" + retry preserves saved T1 anchor AND H-intervened settings.
+        let journalB = FakeJournal1510()
+        journalB.dropNextConfigureReply = true
+        var stateB = FolderPhotoSyncState()
+        stateB.optInExistingFolder(existing: [(relPath: "old.jpg", inode: FolderPhotoInode(device: 1, inode: 11))])
+        let policyB = FolderPhotoLivePolicy(
+            folderID: "f-retry", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let hostB = MockRunnerHost(policy: policyB, state: stateB)
+        let transportB = MockRunnerTransport(folderID: "f-retry", candidateID: "c-1")
+        transportB.wantedResponse = FolderPhotoWantedResponse(collection: .folder(deviceCID: "cid-1", folderID: "f-retry"), wanted: [])
+        transportB.configureResponder = { req in journalB.applyConfigure(req) }
+        transportB.statusResponder = { fid in .ok(FolderPhotoStatusResponse(ok: true, status: journalB.status(folderID: fid))) }
+
+        // Pass 1 commits "none" at T1 on journal, then reply is lost (.transient).
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostB, transport: transportB)
+        XCTAssertEqual(journalB.chosenRange, "none")
+        let t1 = journalB.chosenAtTick
+        XCTAssertEqual(hostB.persistedState?.pendingInitialRange, .newOnly, "Lost reply must retain pendingInitialRange for retry")
+
+        // Retry with no H change must preserve T1 anchor without re-anchoring.
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostB, transport: transportB)
+        XCTAssertEqual(transportB.configureRequests.count, 2)
+        XCTAssertEqual(transportB.configureRequests[1].initialRange, .newOnly)
+        XCTAssertNil(transportB.configureRequests[1].range)
+        XCTAssertEqual(journalB.chosenRange, "none")
+        XCTAssertEqual(journalB.chosenAtTick, t1, "Retry of initial_range=none must not re-anchor T1")
+        XCTAssertNil(hostB.persistedState?.pendingInitialRange)
+
+        // Repeat lost-reply where H chooses "30d" + pauses + enables keep_originals BEFORE retry lands.
+        let journalC = FakeJournal1510()
+        journalC.dropNextConfigureReply = true
+        var stateC = FolderPhotoSyncState()
+        stateC.optInExistingFolder(existing: [(relPath: "old.jpg", inode: FolderPhotoInode(device: 1, inode: 12))])
+        let hostC = MockRunnerHost(policy: policyB, state: stateC)
+        let transportC = MockRunnerTransport(folderID: "f-retry", candidateID: "c-1")
+        transportC.wantedResponse = FolderPhotoWantedResponse(collection: .folder(deviceCID: "cid-1", folderID: "f-retry"), wanted: [])
+        transportC.configureResponder = { req in journalC.applyConfigure(req) }
+        transportC.statusResponder = { fid in .ok(FolderPhotoStatusResponse(ok: true, status: journalC.status(folderID: fid))) }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostC, transport: transportC)
+        XCTAssertEqual(hostC.persistedState?.pendingInitialRange, .newOnly)
+        journalC.hChoose(range: "30d", pause: true, keepOriginals: true, interpretation: .personalPhotoCollection)
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: hostC, transport: transportC)
+        XCTAssertEqual(journalC.chosenRange, "30d", "Lost-reply retry must preserve H choice made before retry")
+        XCTAssertEqual(journalC.paused, true)
+        XCTAssertEqual(journalC.keepOriginals, true)
+        XCTAssertEqual(journalC.interpretation, .personalPhotoCollection)
+        XCTAssertNil(hostC.persistedState?.pendingInitialRange)
+    }
+
+    func testOlderPre1510JournalIgnoresInitialRangeFailsClosedAndLeavesExplicitReviewOpen() async {
+        // Older journal (<15.10.0) ignores unknown `initial_range`, leaves chosen_range unset,
+        // and returns 200 OK with `substate: "choose"`. Client must fail closed (no `range: "none"`
+        // fallback) and leave explicit journal review available.
+        let chooseStatus = PhotoCollectionStatus(
+            collection: .folder(deviceCID: "cid-old", folderID: "f-old"),
+            state: "setting_up",
+            substate: "choose",
+            upgradeState: .sharedPhotoPathActive,
+            counts: PhotoCollectionCounts(scannedTotal: 0, selected: 0, inJournal: 0, available: 0),
+            historyEstimates: [:]
+        )
+        var state = FolderPhotoSyncState()
+        state.optInExistingFolder(existing: [(relPath: "old.jpg", inode: FolderPhotoInode(device: 1, inode: 20))])
+        let policy = FolderPhotoLivePolicy(
+            folderID: "f-old", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host = MockRunnerHost(policy: policy, state: state)
+        let transport = MockRunnerTransport(folderID: "f-old", candidateID: "c-1")
+        transport.wantedResponse = FolderPhotoWantedResponse(collection: .folder(deviceCID: "cid-old", folderID: "f-old"), wanted: [])
+        transport.configureResponder = { req in
+            XCTAssertNil(req.range, "Client must never fall back to unconditional range=none on older journals")
+            return .ok(chooseStatus)
+        }
+        transport.statusResponder = { _ in .ok(FolderPhotoStatusResponse(ok: true, status: chooseStatus)) }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.configureRequests.count, 1)
+        XCTAssertEqual(transport.configureRequests.first?.initialRange, .newOnly)
+        XCTAssertNil(transport.configureRequests.first?.range)
+        XCTAssertNil(host.persistedState?.pendingInitialRange, "Older-journal 200 OK must clear pendingInitialRange without retry loop")
+
+        // Second pass must NOT re-send configure or fall back to range="none".
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.configureRequests.count, 1)
+
+        let controls = FolderPhotoControlsPolicy(
+            folderID: "f-old",
+            folderPhotosCapabilityListed: true,
+            isSetup: false,
+            kindsPhotosEnabled: true,
+            photoPathOptedIn: true,
+            photoHistoryOptedIn: false,
+            hasHeldOutPhotoHistory: host.persistedState?.hasHeldOutPhotoHistory ?? false,
+            olderPhotoHistoryScanned: host.persistedState?.olderPhotoHistoryScanned ?? false,
+            photoStatus: host.persistedState?.lastStatus.map(FolderPhotoStatusSummary.init)
+        )
+        XCTAssertTrue(controls.showsChooseInitialRangeInJournal, "Explicit review CTA must remain available on pre-15.10.0 journals")
+        XCTAssertTrue(controls.showsReviewOlderPhotosInJournal)
+        XCTAssertTrue(controls.showsScanOlderPhotosAction)
+    }
+
+    func testExplicitSettingsPauseResumeAndScanOnlyPathsRemainIntact() async throws {
+        // 1. Brand-new folder setup is pure scan-only (zero configure calls, scan/start omits keep_originals).
+        var newState = FolderPhotoSyncState()
+        newState.prepareNewFolderSetup()
+        let basePolicy = FolderPhotoLivePolicy(
+            folderID: "f-new", displayName: "Photos", interpretation: .personalPhotoCollection, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host = MockRunnerHost(policy: basePolicy, state: newState)
+        let transport = MockRunnerTransport(folderID: "f-new", candidateID: "c-1")
+        transport.wantedResponse = FolderPhotoWantedResponse(collection: .folder(deviceCID: "cid-1", folderID: "f-new"), wanted: [])
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.configureRequests.count, 0, "Brand-new folder scan-only setup must not send configure")
+        let initialScanStart = try XCTUnwrap(transport.scanStartRequests.first)
+        XCTAssertEqual(initialScanStart.interpretation, .personalPhotoCollection)
+        XCTAssertNil(initialScanStart.keepOriginals)
+
+        // 2. Explicit single-field change to keepOriginals emits ONLY keep_originals (omits interpretation, paused, range).
+        if var disk = host.persistedState {
+            disk.markKeepOriginalsDirty()
+            host.persistedState = disk
+        }
+        host.policy = FolderPhotoLivePolicy(
+            folderID: "f-new", displayName: "Photos", interpretation: .personalPhotoCollection, keepOriginals: true,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 2
+        )
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.configureRequests.count, 1)
+        let koJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(try FolderPhotoWire.configureRequest(try XCTUnwrap(transport.configureRequests.last)).body)) as? [String: Any])
+        XCTAssertEqual(koJSON["keep_originals"] as? Bool, true)
+        XCTAssertNil(koJSON["interpretation"])
+        XCTAssertNil(koJSON["paused"])
+        XCTAssertNil(koJSON["initial_range"])
+        XCTAssertNil(koJSON["range"])
+
+        // 3. Explicit single-field change to interpretation emits ONLY interpretation (omits keep_originals, paused).
+        if var disk = host.persistedState {
+            disk.markInterpretationDirty()
+            host.persistedState = disk
+        }
+        host.policy = FolderPhotoLivePolicy(
+            folderID: "f-new", displayName: "Photos", interpretation: .mixed, keepOriginals: true,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 3
+        )
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        let interpJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(try FolderPhotoWire.configureRequest(try XCTUnwrap(transport.configureRequests.last)).body)) as? [String: Any])
+        XCTAssertEqual(interpJSON["interpretation"] as? String, "mixed")
+        XCTAssertNil(interpJSON["keep_originals"])
+        XCTAssertNil(interpJSON["paused"])
+
+        // 4. Explicit single-field pause emits ONLY paused: true; explicit resume emits ONLY paused: false.
+        if var disk = host.persistedState {
+            disk.markPausedDirty()
+            host.persistedState = disk
+        }
+        host.policy = FolderPhotoLivePolicy(
+            folderID: "f-new", displayName: "Photos", interpretation: .mixed, keepOriginals: true,
+            facet: nil, isPaused: true, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 4
+        )
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        let pauseJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(try FolderPhotoWire.configureRequest(try XCTUnwrap(transport.configureRequests.last)).body)) as? [String: Any])
+        XCTAssertEqual(pauseJSON["paused"] as? Bool, true)
+        XCTAssertNil(pauseJSON["keep_originals"])
+        XCTAssertNil(pauseJSON["interpretation"])
+
+        if var disk = host.persistedState {
+            disk.markPausedDirty()
+            host.persistedState = disk
+        }
+        host.policy = FolderPhotoLivePolicy(
+            folderID: "f-new", displayName: "Photos", interpretation: .mixed, keepOriginals: true,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: false, configGeneration: 5
+        )
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        let resumeJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(try FolderPhotoWire.configureRequest(try XCTUnwrap(transport.configureRequests.last)).body)) as? [String: Any])
+        XCTAssertEqual(resumeJSON["paused"] as? Bool, false)
+        XCTAssertNil(resumeJSON["keep_originals"])
+        XCTAssertNil(resumeJSON["interpretation"])
+
+        // 5. Post-bootstrap scanOlderPhotoHistory is pure scan-only (zero extra configure call, scan/start omits keep_originals).
+        let beforeScanCount = transport.configureRequests.count
+        if var disk = host.persistedState {
+            disk.scanOlderPhotoHistory()
+            disk.needsWalkBeforeFullScan = false
+            host.persistedState = disk
+        }
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(transport.configureRequests.count, beforeScanCount, "Post-bootstrap scanOlderPhotoHistory must remain scan-only")
+        XCTAssertNil(transport.scanStartRequests.last?.keepOriginals, "scanOlderPhotoHistory scan/start must omit keep_originals")
+    }
+
+    func testTwoPendingItemsMismatchedAckLeavesBothPendingWithoutEvictionThenValidRetryDeliversWithDedupRendition() async {
+        // Two pending wanted items A and B with cloud-downloaded local copies.
+        let col = PhotoCollectionRef.folder(deviceCID: "cid-1", folderID: "f-1")
+        let wrongCol = PhotoCollectionRef.folder(deviceCID: "cid-1", folderID: "f-other")
+        var state = FolderPhotoSyncState()
+        state.scanCompleted = true
+        state.needsFullScan = false
+        state.clearDirtyConfigFields()
+        state.hydrateCollection(col)
+
+        let cidA = "cand-a"
+        let cidB = "cand-b"
+        let itemA = FolderPhotoTrackedItem(
+            candidateID: cidA,
+            relPath: "a.jpg",
+            inode: FolderPhotoInode(device: 1, inode: 101),
+            sizeBytes: 100,
+            mtimeMs: 1000,
+            sidecarPath: nil,
+            sidecarSig: nil,
+            revision: "s:100:m:1000",
+            edited: false,
+            candidate: FolderPhotoCandidate(candidateID: cidA, itemID: "item-a", relativePath: "a.jpg"),
+            syncedRevision: "s:100:m:1000",
+            syncedRelPath: "a.jpg",
+            syncedAvailability: .localAvailable
+        )
+        let itemB = FolderPhotoTrackedItem(
+            candidateID: cidB,
+            relPath: "b.jpg",
+            inode: FolderPhotoInode(device: 1, inode: 102),
+            sizeBytes: 100,
+            mtimeMs: 1000,
+            sidecarPath: nil,
+            sidecarSig: nil,
+            revision: "s:100:m:1000",
+            edited: false,
+            candidate: FolderPhotoCandidate(candidateID: cidB, itemID: "item-b", relativePath: "b.jpg"),
+            syncedRevision: "s:100:m:1000",
+            syncedRelPath: "b.jpg",
+            syncedAvailability: .localAvailable
+        )
+        state.items[cidA] = itemA
+        state.items[cidB] = itemB
+
+        let wantedA = PhotoWantedContractItem(
+            candidateID: cidA, capturedAt: "2026-07-14T10:00:00Z", reasonKind: "initial_range",
+            deliveryMode: "preview_512", maxEdge: 512, maxBytes: 262_144,
+            selectionRevision: "s-1", wantedRevision: "w-a", canReportGone: true
+        )
+        let wantedB = PhotoWantedContractItem(
+            candidateID: cidB, capturedAt: "2026-07-14T10:05:00Z", reasonKind: "initial_range",
+            deliveryMode: "preview_512", maxEdge: 512, maxBytes: 262_144,
+            selectionRevision: "s-1", wantedRevision: "w-b", canReportGone: true
+        )
+        state.applyWantedResponse(FolderPhotoWantedResponse(collection: col, wanted: [wantedA, wantedB]))
+
+        let policy = FolderPhotoLivePolicy(
+            folderID: "f-1", displayName: "Photos", interpretation: .mixed, keepOriginals: false,
+            facet: nil, isPaused: false, canSyncMetadata: true, canTransferPixels: true,
+            allowRemoteCloudFetch: true, configGeneration: 1
+        )
+        let host = MockRunnerHost(policy: policy, state: state)
+        let transport = MockRunnerTransport(folderID: "f-1", candidateID: cidA)
+        transport.wantedResponse = FolderPhotoWantedResponse(collection: col, wanted: [wantedA, wantedB])
+
+        // Pass 1: Upload A receives a mismatched ACK naming sibling pending item B, and upload B
+        // receives a wrong-collection ACK for B (then a wrong-wanted-revision check). Neither A nor B
+        // may be released, and NEITHER cloud download may be evicted.
+        transport.uploadResponder = { meta in
+            if meta.assetID == cidA {
+                return .ack(PhotoPixelReceiptAck(
+                    collection: col,
+                    candidateID: cidB,
+                    wantedRevision: "w-b",
+                    clientClass: .delivered,
+                    receiptID: "rcpt-cross-b"
+                ))
+            }
+            return .ack(PhotoPixelReceiptAck(
+                collection: wrongCol,
+                candidateID: cidB,
+                wantedRevision: "w-b",
+                clientClass: .delivered,
+                receiptID: "rcpt-wrong-col"
+            ))
+        }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(Set(Array(host.persistedState?.pendingWanted.keys ?? [:].keys)), Set([cidA, cidB]), "Mismatched ACKs must leave both A and B pending")
+        XCTAssertTrue(host.releaseCalls.isEmpty, "Mismatched ACK for A must NOT evict A's cloud download")
+
+        // Pass 2: Upload A receives a wrong wanted_revision for A; upload B holds (.transient).
+        // Still zero releases and zero evictions.
+        transport.uploadResponder = { meta in
+            if meta.assetID == cidA {
+                return .ack(PhotoPixelReceiptAck(
+                    collection: col,
+                    candidateID: cidA,
+                    wantedRevision: "w-stale",
+                    clientClass: .delivered,
+                    receiptID: "rcpt-stale-rev"
+                ))
+            }
+            return .transient
+        }
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertEqual(Set(Array(host.persistedState?.pendingWanted.keys ?? [:].keys)), Set([cidA, cidB]), "Stale wanted_revision ACK must leave A and B pending")
+        XCTAssertTrue(host.releaseCalls.isEmpty, "Stale wanted_revision ACK must NOT evict A's cloud download")
+
+        // Pass 3 (valid retry): Upload A (preview_512) returns a valid ACK bound to A whose rendition
+        // reports the journal's canonical retained `.original` rendition on dedup; Upload B returns
+        // a valid ACK bound to B. Both must release and evict cleanly.
+        let canonicalDedupRendition = PhotoRenditionIdentity(renditionKind: .original, revision: "rev-canon-orig")
+        transport.uploadResponder = { meta in
+            if meta.assetID == cidA {
+                return .ack(PhotoPixelReceiptAck(
+                    collection: col,
+                    candidateID: cidA,
+                    wantedRevision: "w-a",
+                    clientClass: .delivered,
+                    receiptID: "rcpt-a-dedup",
+                    rendition: canonicalDedupRendition
+                ))
+            }
+            return .ack(PhotoPixelReceiptAck(
+                collection: col,
+                candidateID: cidB,
+                wantedRevision: "w-b",
+                clientClass: .delivered,
+                receiptID: "rcpt-b"
+            ))
+        }
+
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: transport)
+        XCTAssertTrue(host.persistedState?.pendingWanted.isEmpty ?? false, "Valid bound retry ACKs must settle both A and B")
+        XCTAssertEqual(host.releaseCalls, ["a.jpg", "b.jpg"], "Cloud downloads must evict only after matching bound ACKs")
     }
 }
