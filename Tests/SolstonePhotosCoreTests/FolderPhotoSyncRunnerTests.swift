@@ -1549,4 +1549,99 @@ final class FolderPhotoSyncRunnerTests: XCTestCase {
         XCTAssertEqual(tr4.scanStartRequests.count, 0, "Failed durable pre-send spend must send 0 scan/start")
         XCTAssertEqual(host4.persistedState?.initialSetupSent, false)
     }
+
+    func testNamedToNoneFacetClearEmitsExplicitNullWhileUnchangedFacetOmitsKey() async throws {
+        // Presence-aware journal stub: omits facet -> preserve; facet: null -> clear; facet: "x" -> set.
+        final class PresenceAwareFacetJournal: @unchecked Sendable {
+            private let lock = NSLock()
+            var facet: String? = "work"
+            var rawConfigureBodies: [[String: Any]] = []
+
+            func applyConfigure(_ req: FolderPhotoConfigureRequest) -> FolderPhotoRouteOutcome<PhotoCollectionStatus> {
+                self.lock.withLock {
+                    if let body = try? FolderPhotoWire.configureRequest(req).body,
+                       let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+                    {
+                        self.rawConfigureBodies.append(obj)
+                        if let raw = obj["facet"] {
+                            if raw is NSNull {
+                                self.facet = nil
+                            } else if let str = raw as? String {
+                                self.facet = str
+                            }
+                        }
+                    }
+                    return .ok(PhotoCollectionStatus(
+                        collection: .folder(deviceCID: "cid-1", folderID: req.folderID),
+                        state: "on",
+                        substate: "steady",
+                        upgradeState: .sharedPhotoPathActive,
+                        counts: PhotoCollectionCounts()
+                    ))
+                }
+            }
+        }
+
+        let journal = PresenceAwareFacetJournal()
+        var st = FolderPhotoSyncState()
+        st.prepareNewFolderSetup()
+        let polInit = FolderPhotoLivePolicy(
+            folderID: "f-facet", displayName: "Work", interpretation: .mixed,
+            keepOriginals: false, facet: "work", isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 1
+        )
+        let host = MockRunnerHost(policy: polInit, state: st)
+        let tr = MockRunnerTransport(folderID: "f-facet", candidateID: "c-1")
+        tr.configureResponder = { journal.applyConfigure($0) }
+
+        // Initial setup completes with facet "work" on scan/start (0 configures).
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: tr)
+        XCTAssertEqual(tr.configureRequests.count, 0)
+        XCTAssertEqual(journal.facet, "work")
+
+        // 1. Unrelated single-field edit (keep_originals=true) with unchanged facet MUST omit `"facet"` key -> journal keeps "work".
+        var afterInit = try XCTUnwrap(host.persistedState)
+        afterInit.markPostSetupKeepOriginalsDirty()
+        host.persistedState = afterInit
+        host.policy = FolderPhotoLivePolicy(
+            folderID: "f-facet", displayName: "Work", interpretation: .mixed,
+            keepOriginals: true, facet: "work", isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 2
+        )
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: tr)
+        XCTAssertEqual(journal.rawConfigureBodies.count, 1)
+        XCTAssertNil(journal.rawConfigureBodies[0]["facet"], "Unchanged facet must omit `facet` key")
+        XCTAssertEqual(journal.facet, "work")
+
+        // 2. Deliberate named->none facet clear (`work -> nil`) marks `facetDirty`, emits explicit `"facet": null` (NSNull) -> clears journal facet!
+        var beforeClear = try XCTUnwrap(host.persistedState)
+        beforeClear.markPostSetupFacetDirty()
+        host.persistedState = beforeClear
+        host.policy = FolderPhotoLivePolicy(
+            folderID: "f-facet", displayName: "Work", interpretation: .mixed,
+            keepOriginals: true, facet: nil, isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 3
+        )
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: tr)
+        XCTAssertEqual(journal.rawConfigureBodies.count, 2)
+        XCTAssertTrue(journal.rawConfigureBodies[1]["facet"] is NSNull, "Deliberate work->none clear must emit JSON null (NSNull)")
+        XCTAssertNil(journal.rawConfigureBodies[1]["keep_originals"])
+        XCTAssertNil(journal.rawConfigureBodies[1]["interpretation"])
+        XCTAssertNil(journal.rawConfigureBodies[1]["paused"])
+        XCTAssertNil(journal.facet, "Presence-aware journal must clear facet to nil on explicit null")
+        XCTAssertEqual(host.persistedState?.facetDirty, false)
+
+        // 3. Subsequent unrelated edit (keep_originals=false) while facet stays nil MUST omit `"facet"` (not resend null).
+        var afterClear = try XCTUnwrap(host.persistedState)
+        afterClear.markPostSetupKeepOriginalsDirty()
+        host.persistedState = afterClear
+        host.policy = FolderPhotoLivePolicy(
+            folderID: "f-facet", displayName: "Work", interpretation: .mixed,
+            keepOriginals: false, facet: nil, isPaused: false,
+            canSyncMetadata: true, canTransferPixels: true, allowRemoteCloudFetch: false, configGeneration: 4
+        )
+        await FolderPhotoSyncRunner.runPass(deviceName: "Mac", deviceKind: "mac", host: host, transport: tr)
+        XCTAssertEqual(journal.rawConfigureBodies.count, 3)
+        XCTAssertNil(journal.rawConfigureBodies[2]["facet"], "Unchanged nil facet must omit `facet` key, never resend null")
+    }
 }

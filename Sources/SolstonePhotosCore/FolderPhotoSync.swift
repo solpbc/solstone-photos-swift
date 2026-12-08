@@ -1371,6 +1371,8 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
         guard self.hasDirtyConfigFields || autoInitial != nil || explicitRange != nil || explicitWiden != nil else {
             return nil
         }
+        let cleanedFacet = facet?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedFacet = (cleanedFacet?.isEmpty == true) ? nil : cleanedFacet
         return FolderPhotoConfigureRequest(
             folderID: folderID,
             displayName: self.displayNameDirty ? displayName : nil,
@@ -1381,7 +1383,8 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
             widenRange: explicitWiden,
             paused: self.pausedDirty ? paused : nil,
             turnOff: false,
-            facet: self.facetDirty ? facet : nil
+            facet: self.facetDirty ? resolvedFacet : nil,
+            clearFacet: self.facetDirty && resolvedFacet == nil
         )
     }
 
@@ -1395,7 +1398,7 @@ public nonisolated struct FolderPhotoSyncState: Codable, Equatable, Sendable {
             if sentRequest.interpretation != nil { self.interpretationDirty = false }
             if sentRequest.keepOriginals != nil { self.keepOriginalsDirty = false }
             if sentRequest.paused != nil { self.pausedDirty = false }
-            if sentRequest.facet != nil || self.facetDirty { self.facetDirty = false }
+            if sentRequest.facet != nil || sentRequest.clearFacet { self.facetDirty = false }
             if sentRequest.initialRange != nil { self.pendingInitialRange = nil }
             if sentRequest.range != nil { self.pendingRange = nil }
             if sentRequest.widenRange != nil { self.pendingWidenRange = nil }

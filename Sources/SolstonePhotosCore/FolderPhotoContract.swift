@@ -1644,6 +1644,10 @@ public nonisolated struct FolderPhotoConfigureRequest: Codable, Equatable, Senda
     public var keepCandidateIDs: [String]
     public var dropCandidateIDs: [String]
     public var facet: String?
+    /// When `true` and `facet == nil`, explicitly serializes `"facet": null` so a presence-aware
+    /// journal clears a previously saved facet; when `false` and `facet == nil`, omits `"facet"`
+    /// so the journal preserves its saved facet. Older journals ignore `"facet": null`.
+    public var clearFacet: Bool
 
     public init(
         folderID: String,
@@ -1657,7 +1661,8 @@ public nonisolated struct FolderPhotoConfigureRequest: Codable, Equatable, Senda
         turnOff: Bool = false,
         keepCandidateIDs: [String] = [],
         dropCandidateIDs: [String] = [],
-        facet: String? = nil
+        facet: String? = nil,
+        clearFacet: Bool = false
     ) {
         self.folderID = folderID
         self.displayName = displayName
@@ -1671,6 +1676,7 @@ public nonisolated struct FolderPhotoConfigureRequest: Codable, Equatable, Senda
         self.keepCandidateIDs = keepCandidateIDs
         self.dropCandidateIDs = dropCandidateIDs
         self.facet = facet
+        self.clearFacet = facet == nil && clearFacet
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1686,6 +1692,53 @@ public nonisolated struct FolderPhotoConfigureRequest: Codable, Equatable, Senda
         case keepCandidateIDs = "keep_candidate_ids"
         case dropCandidateIDs = "drop_candidate_ids"
         case facet
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.folderID = try c.decode(String.self, forKey: .folderID)
+        self.displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        self.interpretation = try c.decodeIfPresent(FolderPhotoInterpretation.self, forKey: .interpretation)
+        self.keepOriginals = try c.decodeIfPresent(Bool.self, forKey: .keepOriginals)
+        self.initialRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .initialRange)
+        self.range = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .range)
+        self.widenRange = try c.decodeIfPresent(PhotoRangeSpec.self, forKey: .widenRange)
+        self.paused = try c.decodeIfPresent(Bool.self, forKey: .paused)
+        self.turnOff = try c.decodeIfPresent(Bool.self, forKey: .turnOff) ?? false
+        self.keepCandidateIDs = try c.decodeIfPresent([String].self, forKey: .keepCandidateIDs) ?? []
+        self.dropCandidateIDs = try c.decodeIfPresent([String].self, forKey: .dropCandidateIDs) ?? []
+        if c.contains(.facet) {
+            if try c.decodeNil(forKey: .facet) {
+                self.facet = nil
+                self.clearFacet = true
+            } else {
+                self.facet = try c.decode(String.self, forKey: .facet)
+                self.clearFacet = false
+            }
+        } else {
+            self.facet = nil
+            self.clearFacet = false
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.folderID, forKey: .folderID)
+        try c.encodeIfPresent(self.displayName, forKey: .displayName)
+        try c.encodeIfPresent(self.interpretation, forKey: .interpretation)
+        try c.encodeIfPresent(self.keepOriginals, forKey: .keepOriginals)
+        try c.encodeIfPresent(self.initialRange, forKey: .initialRange)
+        try c.encodeIfPresent(self.range, forKey: .range)
+        try c.encodeIfPresent(self.widenRange, forKey: .widenRange)
+        try c.encodeIfPresent(self.paused, forKey: .paused)
+        try c.encode(self.turnOff, forKey: .turnOff)
+        try c.encode(self.keepCandidateIDs, forKey: .keepCandidateIDs)
+        try c.encode(self.dropCandidateIDs, forKey: .dropCandidateIDs)
+        if let facet = self.facet {
+            try c.encode(facet, forKey: .facet)
+        } else if self.clearFacet {
+            try c.encodeNil(forKey: .facet)
+        }
     }
 }
 

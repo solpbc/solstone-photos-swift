@@ -505,4 +505,45 @@ final class FolderPhotoContractTests: XCTestCase {
             XCTAssertEqual(req.headers[FolderPhotoWire.headerName], FolderPhotoWire.headerValue)
         }
     }
+
+    func testConfigurePresenceAwareFacetEncodingDistinguishesOmittedNamedAndExplicitNull() throws {
+        let decoder = JSONDecoder()
+
+        // 1. Unchanged (facet == nil, clearFacet == false): JSON omits `"facet"` completely -> preserve.
+        let omittedReq = try FolderPhotoWire.configureRequest(FolderPhotoConfigureRequest(
+            folderID: "f1",
+            keepOriginals: true
+        ))
+        let omittedBody = try XCTUnwrap(omittedReq.body)
+        let omittedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: omittedBody) as? [String: Any])
+        XCTAssertNil(omittedObj["facet"], "Unchanged facet must omit the `facet` key so journal preserves it")
+        let decodedOmitted = try decoder.decode(FolderPhotoConfigureRequest.self, from: omittedBody)
+        XCTAssertNil(decodedOmitted.facet)
+        XCTAssertFalse(decodedOmitted.clearFacet)
+
+        // 2. Named (`facet: "work"`): JSON encodes `"facet": "work"`.
+        let namedReq = try FolderPhotoWire.configureRequest(FolderPhotoConfigureRequest(
+            folderID: "f1",
+            facet: "work"
+        ))
+        let namedBody = try XCTUnwrap(namedReq.body)
+        let namedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: namedBody) as? [String: Any])
+        XCTAssertEqual(namedObj["facet"] as? String, "work")
+        let decodedNamed = try decoder.decode(FolderPhotoConfigureRequest.self, from: namedBody)
+        XCTAssertEqual(decodedNamed.facet, "work")
+        XCTAssertFalse(decodedNamed.clearFacet)
+
+        // 3. Deliberate dirty-nil clear (`facet: nil, clearFacet: true`): JSON explicitly encodes `"facet": null` (NSNull).
+        let clearReq = try FolderPhotoWire.configureRequest(FolderPhotoConfigureRequest(
+            folderID: "f1",
+            facet: nil,
+            clearFacet: true
+        ))
+        let clearBody = try XCTUnwrap(clearReq.body)
+        let clearObj = try XCTUnwrap(JSONSerialization.jsonObject(with: clearBody) as? [String: Any])
+        XCTAssertTrue(clearObj["facet"] is NSNull, "Deliberate facet clear must serialize explicit JSON null (NSNull), got \(String(describing: clearObj["facet"]))")
+        let decodedClear = try decoder.decode(FolderPhotoConfigureRequest.self, from: clearBody)
+        XCTAssertNil(decodedClear.facet)
+        XCTAssertTrue(decodedClear.clearFacet)
+    }
 }
