@@ -464,7 +464,7 @@ final class FolderPhotoContractTests: XCTestCase {
         XCTAssertEqual(ncReq.path, FolderPhotoWire.nonCopyPath)
     }
 
-    func testFolderPhotosCapabilityPredicateAcceptsOldOnlyNewOnlyOrBothAndRejectsNeither() {
+    func testFolderPhotosCapabilityPredicateAcceptsOldOnlyNewOnlyOrBothAndRejectsNeither() throws {
         // Old-only explicit-test journals stay usable.
         XCTAssertTrue(PhotoCollectionContract.supportsFolderPhotos(capabilities: ["folder", "folder_photos"]))
         XCTAssertTrue(FolderPhotoWire.supportsCapability(["folder_photos"]))
@@ -481,5 +481,28 @@ final class FolderPhotoContractTests: XCTestCase {
         XCTAssertFalse(PhotoCollectionContract.supportsFolderPhotos(capabilities: []))
         XCTAssertFalse(FolderPhotoWire.supportsCapability(["folder", "photos_library_ingest", "photos_library_mac"]))
         XCTAssertFalse(FolderPhotoWire.supportsCapability(["folder_photos_v3", "folder_photos ", "folder_photo"]))
+
+        // All scoped `/app/devices/ingest/folder/photos/*` wire requests carry `X-Solstone-Folder-Photos: 2`.
+        let scopedRequests: [FolderPhotoWireRequest] = try [
+            FolderPhotoWire.scanStartRequest(FolderPhotoScanStartRequest(folderID: "f1")),
+            FolderPhotoWire.scanBatchRequest(FolderPhotoScanBatchRequest(folderID: "f1", scanID: "s1", batchIndex: 0, candidates: [])),
+            FolderPhotoWire.scanFinishRequest(FolderPhotoScanFinishRequest(folderID: "f1", scanID: "s1")),
+            FolderPhotoWire.scanChangesRequest(FolderPhotoScanChangesRequest(folderID: "f1")),
+            FolderPhotoWire.statusRequest(folderID: "f1"),
+            FolderPhotoWire.configureRequest(FolderPhotoConfigureRequest(folderID: "f1", initialRange: .newOnly)),
+            FolderPhotoWire.wantedRequest(folderID: "f1", limit: 10),
+            FolderPhotoWire.nonCopyRequest(PhotoNonCopyReport(
+                collection: .folder(deviceCID: "cid-1", folderID: "f1"),
+                candidateID: "cand-1",
+                wantedRevision: "w-1",
+                status: .cloudWaiting
+            )),
+        ]
+        XCTAssertEqual(scopedRequests.count, 8)
+        for req in scopedRequests {
+            XCTAssertTrue(req.path.hasPrefix("/app/devices/ingest/folder/photos/"), "Unexpected path \(req.path)")
+            XCTAssertEqual(req.headers["X-Solstone-Folder-Photos"], "2", "Missing v2 header on \(req.path)")
+            XCTAssertEqual(req.headers[FolderPhotoWire.headerName], FolderPhotoWire.headerValue)
+        }
     }
 }

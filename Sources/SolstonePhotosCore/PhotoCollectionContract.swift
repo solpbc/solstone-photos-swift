@@ -12,6 +12,8 @@ public nonisolated enum PhotoCollectionContract {
     public static let photosLibraryIngestCapability = "photos_library_ingest"
     public static let folderPhotosCapability = "folder_photos"
     public static let folderPhotosV2Capability = "folder_photos_v2"
+    public static let folderPhotosHeaderName = "X-Solstone-Folder-Photos"
+    public static let folderPhotosHeaderValue = "2"
     public static let photosLibraryMacCapability = "photos_library_mac"
     public static let preview512MaxEdge = 512
     public static let preview512MaxBytes: UInt64 = 2 * 1024 * 1024

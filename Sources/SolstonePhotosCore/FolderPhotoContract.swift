@@ -21,17 +21,20 @@ public nonisolated struct FolderPhotoWireRequest: Equatable, Sendable {
     public let path: String
     public let body: Data?
     public let contentType: String?
+    public let headers: [String: String]
 
     public init(
         method: String,
         path: String,
         body: Data? = nil,
-        contentType: String? = nil
+        contentType: String? = nil,
+        headers: [String: String] = [FolderPhotoWire.headerName: FolderPhotoWire.headerValue]
     ) {
         self.method = method
         self.path = path
         self.body = body
         self.contentType = contentType
+        self.headers = headers
     }
 }
 
@@ -39,6 +42,8 @@ public nonisolated struct FolderPhotoWireRequest: Equatable, Sendable {
 public nonisolated enum FolderPhotoWire {
     public static let capability = PhotoCollectionContract.folderPhotosCapability
     public static let capabilityV2 = PhotoCollectionContract.folderPhotosV2Capability
+    public static let headerName = PhotoCollectionContract.folderPhotosHeaderName
+    public static let headerValue = PhotoCollectionContract.folderPhotosHeaderValue
 
     /// Single shared capability predicate for Apple folder clients (`folder_photos_v2` or legacy `folder_photos`).
     public static func supportsCapability<S: Sequence>(_ capabilities: S) -> Bool where S.Element == String {
