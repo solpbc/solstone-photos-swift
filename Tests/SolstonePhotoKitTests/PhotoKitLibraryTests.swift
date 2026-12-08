@@ -129,4 +129,42 @@ final class PhotoKitLibraryTests: XCTestCase {
         let roundTripped = try XCTUnwrap(PhotoKitLibrary.makeCloudIdentifier(archivedString: archived))
         XCTAssertEqual(id.stringValue, roundTripped.stringValue)
     }
+
+    func testUnmodifiedOriginalDigestEligibilityAndPrimaryResourceSelection() {
+        XCTAssertTrue(PhotoKitLibrary.isEligibleForUnmodifiedOriginalDigest(
+            mediaTypeRaw: PHAssetMediaType.image.rawValue,
+            isHidden: false,
+            isScreenshot: false,
+            hasAdjustments: false
+        ))
+        XCTAssertFalse(PhotoKitLibrary.isEligibleForUnmodifiedOriginalDigest(
+            mediaTypeRaw: PHAssetMediaType.image.rawValue,
+            isHidden: false,
+            isScreenshot: false,
+            hasAdjustments: true
+        ))
+        XCTAssertFalse(PhotoKitLibrary.isEligibleForUnmodifiedOriginalDigest(
+            mediaTypeRaw: PHAssetMediaType.image.rawValue,
+            isHidden: true,
+            isScreenshot: false,
+            hasAdjustments: false
+        ))
+        XCTAssertFalse(PhotoKitLibrary.isEligibleForUnmodifiedOriginalDigest(
+            mediaTypeRaw: PHAssetMediaType.image.rawValue,
+            isHidden: false,
+            isScreenshot: true,
+            hasAdjustments: false
+        ))
+        XCTAssertFalse(PhotoKitLibrary.isEligibleForUnmodifiedOriginalDigest(
+            mediaTypeRaw: PHAssetMediaType.video.rawValue,
+            isHidden: false,
+            isScreenshot: false,
+            hasAdjustments: false
+        ))
+
+        XCTAssertTrue(PhotoKitLibrary.selectsPrimaryOriginalResource(type: .photo))
+        XCTAssertFalse(PhotoKitLibrary.selectsPrimaryOriginalResource(type: .alternatePhoto))
+        XCTAssertFalse(PhotoKitLibrary.selectsPrimaryOriginalResource(type: .fullSizePhoto))
+        XCTAssertFalse(PhotoKitLibrary.selectsPrimaryOriginalResource(type: .adjustmentData))
+    }
 }

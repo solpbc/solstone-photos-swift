@@ -1749,10 +1749,22 @@ public final class PhotosLibraryEngine {
             }
             guard self.canDeliver(generation) else { return (handled, .skipped) }
             if let outbox = outboxMode, case .jpeg(let data) = exportResult {
+                let rawOriginalSHA256 = await self.media.originalUnmodifiedBytesSHA256(
+                    localIdentifier: item.assetID,
+                    cloudID: item.cloudID
+                )
+                let validOriginalSHA256 = rawOriginalSHA256.flatMap {
+                    FolderPhotoWire.isSHA256Hex($0) ? $0 : nil
+                }
+                guard self.canDeliver(generation) else { return (handled, .skipped) }
                 self.lastDeliveryStep = "stage"
                 do {
                     try await outbox.stage(PhotosOutboxCopy(
-                        assetID: item.assetID, cloudID: item.cloudID, jpeg: data, capturedAt: item.capturedAt
+                        assetID: item.assetID,
+                        cloudID: item.cloudID,
+                        jpeg: data,
+                        capturedAt: item.capturedAt,
+                        senderOriginalSHA256: validOriginalSHA256
                     ))
                     staged += 1
                     handled += 1

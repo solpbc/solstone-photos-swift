@@ -10,12 +10,22 @@ public nonisolated struct PhotosOutboxCopy: Equatable, Sendable {
     public var jpeg: Data
     /// The wanted item's capture time, as the journal sent it.
     public var capturedAt: String?
+    /// Optional 64-lowercase-hex SHA-256 of the unmodified original still bytes when already
+    /// present locally on device (never hydrated from iCloud solely for hashing).
+    public var senderOriginalSHA256: String?
 
-    public init(assetID: String, cloudID: String?, jpeg: Data, capturedAt: String?) {
+    public init(
+        assetID: String,
+        cloudID: String?,
+        jpeg: Data,
+        capturedAt: String?,
+        senderOriginalSHA256: String? = nil
+    ) {
         self.assetID = assetID
         self.cloudID = cloudID
         self.jpeg = jpeg
         self.capturedAt = capturedAt
+        self.senderOriginalSHA256 = senderOriginalSHA256
     }
 }
 

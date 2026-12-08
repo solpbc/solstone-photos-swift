@@ -355,8 +355,29 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
         return .jpeg(jpeg)
     }
 
+    /// Eligibility predicate for computing `sender_original_sha256` on a selected library asset:
+    /// requires a visible, non-screenshot, unmodified still image (never an edited rendition).
+    public static func isEligibleForUnmodifiedOriginalDigest(
+        mediaTypeRaw: Int,
+        isHidden: Bool,
+        isScreenshot: Bool,
+        hasAdjustments: Bool
+    ) -> Bool {
+        mediaTypeRaw == PHAssetMediaType.image.rawValue
+            && !isHidden
+            && !isScreenshot
+            && !hasAdjustments
+    }
+
+    /// Selects only the primary unmodified `.photo` resource (never `.alternatePhoto`, which on
+    /// RAW+JPEG pairs can represent a different companion stream).
+    public static func selectsPrimaryOriginalResource(type: PHAssetResourceType) -> Bool {
+        type == .photo
+    }
+
     /// Streams unmodified original still bytes (`isNetworkAccessAllowed = false`) through SHA-256.
-    /// Returns `nil` when the asset is missing, cloud-only under Optimize Storage, or offline (3303).
+    /// Returns `nil` when the asset is missing, edited, hidden, screenshot, cloud-only under
+    /// Optimize Storage, or offline (3303).
     public func originalUnmodifiedBytesSHA256(localIdentifier: String, cloudID: String?) async -> String? {
         guard !Task.isCancelled, self.photosAccess() == .full, self.availabilityState() == .available else {
             return nil
@@ -380,10 +401,17 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
                 continuation.finish()
                 return nil
             }
+            guard Self.isEligibleForUnmodifiedOriginalDigest(
+                mediaTypeRaw: asset.mediaType.rawValue,
+                isHidden: asset.isHidden,
+                isScreenshot: asset.mediaSubtypes.contains(.photoScreenshot),
+                hasAdjustments: asset.hasAdjustments
+            ) else {
+                continuation.finish()
+                return nil
+            }
             let resources = PHAssetResource.assetResources(for: asset)
-            guard let primary = resources.first(where: { $0.type == .photo })
-                ?? resources.first(where: { $0.type == .alternatePhoto })
-            else {
+            guard let primary = resources.first(where: { Self.selectsPrimaryOriginalResource(type: $0.type) }) else {
                 continuation.finish()
                 return nil
             }

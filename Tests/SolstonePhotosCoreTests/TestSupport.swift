@@ -59,6 +59,8 @@ final class FakePhotosMedia: PhotosLibraryMediaAccess, @unchecked Sendable {
     var exportResults: [String: PhotosCopyExportResult] = [:]
     var exportNetworkResults: [String: PhotosCopyExportResult] = [:]
     var exportCalls: [(id: String, allowNetwork: Bool)] = []
+    var originalDigestResults: [String: String?] = [:]
+    var originalDigestCalls: [String] = []
     var observing = false
     var currentAvailability: PhotosLibraryAvailabilityState = .available
 
@@ -113,6 +115,12 @@ final class FakePhotosMedia: PhotosLibraryMediaAccess, @unchecked Sendable {
             return net
         }
         return self.exportResults[localIdentifier] ?? .missingOnDevice
+    }
+
+    func originalUnmodifiedBytesSHA256(localIdentifier: String, cloudID: String?) async -> String? {
+        _ = cloudID
+        self.originalDigestCalls.append(localIdentifier)
+        return self.originalDigestResults[localIdentifier] ?? nil
     }
 
     func setPhotosLibraryObserving(_ on: Bool) { self.observing = on }
