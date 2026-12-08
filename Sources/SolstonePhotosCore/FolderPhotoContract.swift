@@ -14,7 +14,28 @@ public nonisolated struct PhotoContractError: Error, Equatable, CustomStringConv
     public var description: String { self.message }
 }
 
-/// Wire constants, route paths, validators, and journal deep-link helpers shared by Apple folder adapters.
+/// Platform-agnostic HTTP route descriptor built by `FolderPhotoWire`.
+/// Native adapters supply host/port, auth, loopback headers, `URLSession`, and timeouts.
+public nonisolated struct FolderPhotoWireRequest: Equatable, Sendable {
+    public let method: String
+    public let path: String
+    public let body: Data?
+    public let contentType: String?
+
+    public init(
+        method: String,
+        path: String,
+        body: Data? = nil,
+        contentType: String? = nil
+    ) {
+        self.method = method
+        self.path = path
+        self.body = body
+        self.contentType = contentType
+    }
+}
+
+/// Wire constants, route paths, validators, request builders, and journal deep-link helpers shared by Apple folder adapters.
 public nonisolated enum FolderPhotoWire {
     public static let capability = PhotoCollectionContract.folderPhotosCapability
     public static let photosIngestSource = "photos"
@@ -22,6 +43,8 @@ public nonisolated enum FolderPhotoWire {
     public static let originalAcceptedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "gif"]
     public static let maxScanBatchItems = 5_000
     public static let defaultChangesChunkItems = 1_000
+    public static let minWantedLimit = 1
+    public static let maxWantedLimit = 50
     public static let maxCollectionSlugBytes = 64
     public static let metadataAckKind = "metadata_activity"
     public static let pixelReceiptAckKind = "pixel_receipt"
@@ -37,6 +60,72 @@ public nonisolated enum FolderPhotoWire {
     public static let nonCopyPath = "/app/devices/ingest/folder/photos/non-copy"
     public static let ingestPath = "/app/devices/ingest"
     public static let sourcesFallbackPath = "/app/sources/"
+
+    /// Canonical `POST /app/devices/ingest/folder/photos/scan/start` request.
+    public static func scanStartRequest(_ payload: FolderPhotoScanStartRequest) throws -> FolderPhotoWireRequest {
+        try Self.jsonPostRequest(path: Self.scanStartPath, payload: payload)
+    }
+
+    /// Canonical `POST /app/devices/ingest/folder/photos/scan/batch` request.
+    public static func scanBatchRequest(_ payload: FolderPhotoScanBatchRequest) throws -> FolderPhotoWireRequest {
+        try Self.jsonPostRequest(path: Self.scanBatchPath, payload: payload)
+    }
+
+    /// Canonical `POST /app/devices/ingest/folder/photos/scan/finish` request.
+    public static func scanFinishRequest(_ payload: FolderPhotoScanFinishRequest) throws -> FolderPhotoWireRequest {
+        try Self.jsonPostRequest(path: Self.scanFinishPath, payload: payload)
+    }
+
+    /// Canonical `POST /app/devices/ingest/folder/photos/scan/changes` request.
+    public static func scanChangesRequest(_ payload: FolderPhotoScanChangesRequest) throws -> FolderPhotoWireRequest {
+        try Self.jsonPostRequest(path: Self.scanChangesPath, payload: payload)
+    }
+
+    /// Canonical `POST /app/devices/ingest/folder/photos/configure` request.
+    public static func configureRequest(_ payload: FolderPhotoConfigureRequest) throws -> FolderPhotoWireRequest {
+        try Self.jsonPostRequest(path: Self.configurePath, payload: payload)
+    }
+
+    /// Canonical `POST /app/devices/ingest/folder/photos/non-copy` request.
+    public static func nonCopyRequest(_ payload: PhotoNonCopyReport) throws -> FolderPhotoWireRequest {
+        try Self.jsonPostRequest(path: Self.nonCopyPath, payload: payload)
+    }
+
+    /// Canonical `POST /app/devices/ingest/folder/photos/status` request for one watched folder.
+    public static func statusRequest(folderID: String) throws -> FolderPhotoWireRequest {
+        try Self.statusRequest(FolderPhotoStatusRequest(folderID: folderID))
+    }
+
+    /// Canonical `POST /app/devices/ingest/folder/photos/status` request carrying a status update body.
+    public static func statusRequest(_ payload: FolderPhotoStatusRequest) throws -> FolderPhotoWireRequest {
+        try Self.jsonPostRequest(path: Self.statusPath, payload: payload)
+    }
+
+    /// Canonical `GET /app/devices/ingest/folder/photos/wanted?folder_id=...&limit=...` request.
+    /// Clamps `limit` to `1...50` and RFC 3986 percent-encodes `folderID`.
+    public static func wantedRequest(folderID: String, limit: Int) -> FolderPhotoWireRequest {
+        let clampedLimit = max(Self.minWantedLimit, min(limit, Self.maxWantedLimit))
+        let encodedID = Self.percentEncodeQueryValue(folderID)
+        return FolderPhotoWireRequest(
+            method: "GET",
+            path: "\(Self.wantedPath)?folder_id=\(encodedID)&limit=\(clampedLimit)"
+        )
+    }
+
+    private static func jsonPostRequest<Payload: Encodable>(
+        path: String,
+        payload: Payload
+    ) throws -> FolderPhotoWireRequest {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let body = try encoder.encode(payload)
+        return FolderPhotoWireRequest(
+            method: "POST",
+            path: path,
+            body: body,
+            contentType: "application/json"
+        )
+    }
 
     /// Whether `value` is 64 lowercase hexadecimal characters (SHA-256).
     public static func isSHA256Hex(_ value: String) -> Bool {

@@ -361,4 +361,67 @@ final class FolderPhotoContractTests: XCTestCase {
         XCTAssertEqual(FolderPhotoWire.suggestedInterpretation(forFolderName: "DCIM"), .personalPhotoCollection)
         XCTAssertEqual(FolderPhotoWire.suggestedInterpretation(forFolderName: "Project Notes"), .mixed)
     }
+
+    func testSharedWireRequestBuildersEnforceMethodsPathsAndClamping() throws {
+        // Status MUST be POST JSON with FolderPhotoStatusRequest (never GET query).
+        let statusReq = try FolderPhotoWire.statusRequest(folderID: "photos-1")
+        XCTAssertEqual(statusReq.method, "POST")
+        XCTAssertEqual(statusReq.path, FolderPhotoWire.statusPath)
+        XCTAssertEqual(statusReq.contentType, "application/json")
+        let statusBody = try XCTUnwrap(statusReq.body)
+        XCTAssertEqual(String(decoding: statusBody, as: UTF8.self), "{\"folder_id\":\"photos-1\"}")
+        let decodedStatusReq = try JSONDecoder().decode(FolderPhotoStatusRequest.self, from: statusBody)
+        XCTAssertEqual(decodedStatusReq.folderID, "photos-1")
+
+        // Wanted MUST be GET query with limit clamped to 1...50 and percent-encoded folder_id.
+        let wantedNormal = FolderPhotoWire.wantedRequest(folderID: "photos-1", limit: 12)
+        XCTAssertEqual(wantedNormal.method, "GET")
+        XCTAssertEqual(wantedNormal.path, "/app/devices/ingest/folder/photos/wanted?folder_id=photos-1&limit=12")
+        XCTAssertNil(wantedNormal.body)
+        XCTAssertNil(wantedNormal.contentType)
+
+        XCTAssertEqual(
+            FolderPhotoWire.wantedRequest(folderID: "photos-1", limit: 0).path,
+            "/app/devices/ingest/folder/photos/wanted?folder_id=photos-1&limit=1"
+        )
+        XCTAssertEqual(
+            FolderPhotoWire.wantedRequest(folderID: "photos-1", limit: 999).path,
+            "/app/devices/ingest/folder/photos/wanted?folder_id=photos-1&limit=50"
+        )
+        XCTAssertEqual(
+            FolderPhotoWire.wantedRequest(folderID: "a&b=c", limit: 5).path,
+            "/app/devices/ingest/folder/photos/wanted?folder_id=a%26b%3Dc&limit=5"
+        )
+
+        // All remaining JSON routes use POST + application/json + canonical path.
+        let startReq = try FolderPhotoWire.scanStartRequest(FolderPhotoScanStartRequest(folderID: "photos-1"))
+        XCTAssertEqual(startReq.method, "POST")
+        XCTAssertEqual(startReq.path, FolderPhotoWire.scanStartPath)
+        XCTAssertEqual(startReq.contentType, "application/json")
+
+        let batchReq = try FolderPhotoWire.scanBatchRequest(FolderPhotoScanBatchRequest(folderID: "photos-1", batchIndex: 0, candidates: []))
+        XCTAssertEqual(batchReq.method, "POST")
+        XCTAssertEqual(batchReq.path, FolderPhotoWire.scanBatchPath)
+
+        let finishReq = try FolderPhotoWire.scanFinishRequest(FolderPhotoScanFinishRequest(folderID: "photos-1"))
+        XCTAssertEqual(finishReq.method, "POST")
+        XCTAssertEqual(finishReq.path, FolderPhotoWire.scanFinishPath)
+
+        let changesReq = try FolderPhotoWire.scanChangesRequest(FolderPhotoScanChangesRequest(folderID: "photos-1"))
+        XCTAssertEqual(changesReq.method, "POST")
+        XCTAssertEqual(changesReq.path, FolderPhotoWire.scanChangesPath)
+
+        let cfgReq = try FolderPhotoWire.configureRequest(FolderPhotoConfigureRequest(folderID: "photos-1", turnOff: true))
+        XCTAssertEqual(cfgReq.method, "POST")
+        XCTAssertEqual(cfgReq.path, FolderPhotoWire.configurePath)
+
+        let ncReq = try FolderPhotoWire.nonCopyRequest(PhotoNonCopyReport(
+            collection: .folder(deviceCID: "cid-1", folderID: "photos-1"),
+            candidateID: "cand-1",
+            wantedRevision: "w-1",
+            status: .cloudWaiting
+        ))
+        XCTAssertEqual(ncReq.method, "POST")
+        XCTAssertEqual(ncReq.path, FolderPhotoWire.nonCopyPath)
+    }
 }
