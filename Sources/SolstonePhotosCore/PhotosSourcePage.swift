@@ -241,10 +241,10 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
     ) -> Bool {
         guard document.discoveryError != nil else { return false }
         if document.discoveryFailureCount >= failureThreshold { return true }
-        if document.pendingRecoveryScan, let next = document.nextFullRescanAllowedAt, now < next {
-            return true
-        }
-        if let since = document.discoveryErrorSince, now.timeIntervalSince(since) >= ageThreshold {
+        // Checks have kept failing for the whole window: measured first failure to latest, so a
+        // quiet day with the app closed is not mistaken for a day of failing checks.
+        if let since = document.discoveryErrorSince, let last = document.discoveryErrorLastAt,
+           last.timeIntervalSince(since) >= ageThreshold {
             return true
         }
         return false
@@ -656,7 +656,9 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
             }
             return Self(
                 sourceState: persistentFailure ? .needsAttention : .active,
-                tileSubtext: persistentFailure ? vocabulary.checkFailedTile : vocabulary.checkRetryingTile,
+                // The home tile names a failure only when the owner has something to do; the page
+                // still says checking is failing, so it never reads "up to date".
+                tileSubtext: persistentFailure ? vocabulary.checkFailedTile : vocabulary.tileSteady,
                 showsTileSubtext: true,
                 tileControl: persistentFailure ? .none : .toggle,
                 pageSubline: persistentFailure ? nil : vocabulary.checkRetryingLine,

@@ -488,4 +488,179 @@ final class PhotosLibraryCoreTests: XCTestCase {
         XCTAssertEqual(failed.sourceState, .needsAttention)
         XCTAssertEqual(failed.primaryAction, .checkNow)
     }
+
+    // A failure the app waits out by itself (link down, journal busy) never counts toward the
+    // strike threshold, but every failure still escalates once a day passes with no success.
+    private final class ClockBox: @unchecked Sendable {
+        // why: test-only clock mutated on the main actor between awaited engine passes.
+        var now: Date
+        init(_ now: Date) { self.now = now }
+    }
+
+    private func makeChangesEngine(
+        clock: ClockBox,
+        seed: (inout PhotosLibraryDocument) -> Void = { _ in }
+    ) -> (URL, PhotosLibraryEngine, FakePhotosMedia, FakePhotosTransport) {
+        let (dir, store) = self.makeTempStore()
+        store.document = PhotosLibraryDocument(everEnabled: true, enabled: true, scanComplete: true)
+        store.document.changeToken = Data([1])
+        seed(&store.document)
+        let media = FakePhotosMedia()
+        let transport = FakePhotosTransport()
+        transport.dashboardSummary = Self.summary(state: "on", substate: "steady", total: 10, arrived: 10, inJournal: 10)
+        let engine = PhotosLibraryEngine(
+            media: media,
+            store: store,
+            transport: transport,
+            discoveryTiming: PhotosDiscoveryTiming(batchRetryDelays: [], now: { clock.now })
+        )
+        engine.isPaired = { true }
+        return (dir, engine, media, transport)
+    }
+
+    private func runChangePass(_ engine: PhotosLibraryEngine, _ media: FakePhotosMedia, id: String) async {
+        media.changeResults = [.delta(addedOrUpdated: [makeSampleAssetRow(id: id)], removedIDs: [], token: Data([2]))]
+        await engine.libraryChanged()
+    }
+
+    func testSelfResolvingFailuresNeverCountButEscalateAfterADayWithoutSuccess() async {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+        let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let failures: [any Error] = [
+            PhotosLibraryTransportError.unpaired,
+            URLError(.networkConnectionLost),
+            PhotosLibraryTransportError.httpStatus(423),
+            PhotosLibraryTransportError.httpStatus(422),
+            URLError(.cancelled),
+            CancellationError(),
+            URLError(.cannotConnectToHost),
+        ]
+        for (i, failure) in failures.enumerated() {
+            transport.scanChangesError = failure
+            await self.runChangePass(engine, media, id: "burst-\(i)")
+            XCTAssertNotNil(engine.document.discoveryError, "pass \(i) should record its error")
+        }
+        XCTAssertEqual(transport.scanChanges.count, failures.count)
+        XCTAssertEqual(engine.document.discoveryFailureCount, 0)
+        XCTAssertNotNil(engine.document.discoveryErrorSince)
+
+        let calm = engine.viewState(vocabulary: self.vocab)
+        XCTAssertEqual(calm.sourceState, .active)
+        XCTAssertEqual(calm.tileControl, .toggle)
+        XCTAssertEqual(calm.tileSubtext, self.vocab.tileSteady)
+        XCTAssertEqual(calm.pageSubline, self.vocab.checkRetryingLine)
+
+        // Checks that keep failing for a whole day, with no success between them, do escalate.
+        for hour in stride(from: 6, through: 24, by: 6) {
+            clock.now = clock.now.addingTimeInterval(6 * 60 * 60)
+            await self.runChangePass(engine, media, id: "hour-\(hour)")
+        }
+        XCTAssertEqual(engine.document.discoveryFailureCount, 0)
+        let stuck = engine.viewState(vocabulary: self.vocab)
+        XCTAssertEqual(stuck.sourceState, .needsAttention)
+        XCTAssertEqual(stuck.tileSubtext, self.vocab.checkFailedTile)
+        XCTAssertEqual(stuck.primaryAction, .checkNow)
+
+        // One successful check clears the clock, so a link that recovers never reaches it.
+        transport.scanChangesError = nil
+        await self.runChangePass(engine, media, id: "recovered")
+        XCTAssertNil(engine.document.discoveryError)
+        XCTAssertNil(engine.document.discoveryErrorSince)
+        XCTAssertEqual(engine.viewState(vocabulary: self.vocab).sourceState, .active)
+        engine.setForegroundActive(false)
+    }
+
+    func testFailuresARetryWontFixStillEscalateAfterThreeStrikes() async {
+        for failure: any Error in [PhotosLibraryTransportError.httpStatus(500), URLError(.timedOut)] {
+            let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+            let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            transport.scanChangesError = failure
+            for i in 0..<2 {
+                await self.runChangePass(engine, media, id: "fail-\(i)")
+            }
+            XCTAssertEqual(engine.document.discoveryFailureCount, 2, "\(failure)")
+            XCTAssertEqual(engine.viewState(vocabulary: self.vocab).sourceState, .active, "\(failure)")
+            await self.runChangePass(engine, media, id: "fail-2")
+            XCTAssertEqual(engine.document.discoveryFailureCount, 3, "\(failure)")
+            let failed = engine.viewState(vocabulary: self.vocab)
+            XCTAssertEqual(failed.sourceState, .needsAttention, "\(failure)")
+            XCTAssertEqual(failed.primaryAction, .checkNow, "\(failure)")
+            engine.setForegroundActive(false)
+        }
+    }
+
+    func testAQuietDayWithTheAppClosedIsNotADayOfFailingChecks() async {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+        let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        transport.scanChangesError = PhotosLibraryTransportError.unpaired
+        await self.runChangePass(engine, media, id: "blip")
+        let firstSince = engine.document.discoveryErrorSince
+
+        clock.now = clock.now.addingTimeInterval(30 * 60 * 60)
+        XCTAssertEqual(engine.viewState(vocabulary: self.vocab).sourceState, .active)
+        await self.runChangePass(engine, media, id: "warm-up")
+        XCTAssertNotEqual(engine.document.discoveryErrorSince, firstSince)
+        XCTAssertEqual(engine.document.discoveryErrorSince, clock.now)
+        XCTAssertEqual(engine.viewState(vocabulary: self.vocab).sourceState, .active)
+        engine.setForegroundActive(false)
+    }
+
+    func testAnOlderBuildsErrorClockDoesNotEscalateOnTheFirstFailureAfterUpgrade() async {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+        let threeDaysAgo = clock.now.addingTimeInterval(-3 * 24 * 60 * 60)
+        let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock) { doc in
+            doc.discoveryError = "scan_changes:disconnected"
+            doc.discoveryErrorSince = threeDaysAgo
+        }
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertNil(engine.document.discoveryErrorLastAt)
+        transport.scanChangesError = PhotosLibraryTransportError.unpaired
+        await self.runChangePass(engine, media, id: "after-upgrade")
+        XCTAssertEqual(engine.document.discoveryErrorSince, clock.now)
+        XCTAssertEqual(engine.viewState(vocabulary: self.vocab).sourceState, .active)
+        engine.setForegroundActive(false)
+    }
+
+    func testFullScanPathClassifiesJournalBusyLikeTheChangesPath() async {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+        for (status, counted) in [(423, false), (422, false), (500, true)] {
+            let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            media.scanRows = [makeSampleAssetRow(id: "a1")]
+            transport.scanStartError = PhotosLibraryTransportError.httpStatus(status)
+            // An expired change history routes the pass into a recovery full scan.
+            media.changeResults = [.expired]
+            await engine.libraryChanged()
+            XCTAssertFalse(transport.scanStarts.isEmpty, "full scan \(status) should reach scan/start")
+            XCTAssertNotNil(engine.document.discoveryError, "full scan \(status) should record its error")
+            XCTAssertEqual(engine.document.discoveryFailureCount > 0, counted, "full scan \(status)")
+            XCTAssertNotNil(engine.document.discoveryErrorSince, "full scan \(status) should start the clock")
+            engine.setForegroundActive(false)
+        }
+    }
+
+    func testRecoveryCooldownAloneIsNotAFault() {
+        let now = Date(timeIntervalSince1970: 1_796_600_000)
+        var doc = PhotosLibraryDocument(everEnabled: true, enabled: true, scanComplete: true)
+        doc.discoveryError = "full_scan:interrupted"
+        doc.discoveryErrorSince = now
+        doc.pendingRecoveryScan = true
+        doc.nextFullRescanAllowedAt = now.addingTimeInterval(1800)
+        XCTAssertFalse(PhotosLibraryViewState.isPersistentDiscoveryFailure(document: doc, now: now))
+        let view = PhotosLibraryViewState.resolve(
+            paired: true, access: .full, capability: .listed, document: doc,
+            isScanning: false, scanChecked: 0, scanTotal: 0,
+            journal: Self.summary(state: "on", substate: "steady", total: 10, arrived: 10, inJournal: 10),
+            lastPromptResult: nil, vocabulary: self.vocab, now: now
+        )
+        XCTAssertEqual(view.sourceState, .active)
+        XCTAssertEqual(view.tileSubtext, self.vocab.tileSteady)
+        XCTAssertNotEqual(view.pageSubline, self.vocab.steadyLine(canWiden: false))
+        doc.discoveryErrorLastAt = now.addingTimeInterval(24 * 60 * 60)
+        XCTAssertTrue(PhotosLibraryViewState.isPersistentDiscoveryFailure(document: doc, now: now))
+    }
+
 }

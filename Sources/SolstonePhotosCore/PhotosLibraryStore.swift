@@ -27,6 +27,9 @@ public nonisolated struct PhotosLibraryDocument: Codable, Equatable, Sendable {
     public var lastFullScanAt: Date?
     public var discoveryError: String?
     public var discoveryErrorSince: Date?
+    /// The most recent failed check. With `discoveryErrorSince`, it bounds how long checks have
+    /// kept failing, which is not the same as how long ago the first one failed.
+    public var discoveryErrorLastAt: Date?
     public var discoveryFailureCount = 0
     public var consecutiveChangeReadFailures = 0
     public var fullRescanFailureCount = 0
@@ -109,6 +112,7 @@ public nonisolated struct PhotosLibraryDocument: Codable, Equatable, Sendable {
         self.lastFullScanAt = try c.decodeIfPresent(Date.self, forKey: .lastFullScanAt)
         self.discoveryError = try c.decodeIfPresent(String.self, forKey: .discoveryError)
         self.discoveryErrorSince = try c.decodeIfPresent(Date.self, forKey: .discoveryErrorSince)
+        self.discoveryErrorLastAt = try c.decodeIfPresent(Date.self, forKey: .discoveryErrorLastAt)
         self.discoveryFailureCount = try c.decodeIfPresent(Int.self, forKey: .discoveryFailureCount) ?? 0
         self.consecutiveChangeReadFailures = try c.decodeIfPresent(Int.self, forKey: .consecutiveChangeReadFailures) ?? 0
         self.fullRescanFailureCount = try c.decodeIfPresent(Int.self, forKey: .fullRescanFailureCount) ?? 0

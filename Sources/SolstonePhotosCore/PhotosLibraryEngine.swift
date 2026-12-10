@@ -342,14 +342,51 @@ public final class PhotosLibraryEngine {
         return false
     }
 
+    /// A failure the app waits out by itself: the link to the journal is down, iOS interrupted
+    /// the pass, or the journal is busy. It still starts the no-success clock, so a link that never
+    /// recovers escalates after `persistentErrorAgeSeconds`, but it never counts toward the strike
+    /// threshold, which is for failures a retry will not fix.
+    private func isSelfResolvingDiscoveryError(_ error: any Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            // The transport dials the local tunnel port: these are the tunnel dropping under a
+            // live request, or the task carrying it being cancelled. A timeout is not here: the
+            // journal took the request and did not answer, which a retry may not fix.
+            case .cancelled, .networkConnectionLost, .cannotConnectToHost:
+                return true
+            default:
+                return false
+            }
+        }
+        if let transportError = error as? PhotosLibraryTransportError {
+            switch transportError {
+            case .unpaired:
+                return self.isPaired()
+            case .httpStatus(let code):
+                return code == 422 || code == 423
+            case .sendNotAdmitted, .invalidURL, .payloadTooLarge, .higherFidelityPeerActive, .decodeFailed:
+                return false
+            }
+        }
+        return false
+    }
+
     private func recordDiscoveryError(_ code: String, preserveFullScanOrigin: Bool = false, countFailure: Bool = true) {
         let now = self.discoveryTiming.now()
         if !(preserveFullScanOrigin && self.store.document.discoveryError?.hasPrefix("full_scan:") == true) {
             self.store.document.discoveryError = code
         }
-        if self.store.document.discoveryErrorSince == nil {
+        // A failure after a full quiet window starts a fresh clock: nothing failed in between
+        // because nothing was checked, so the earlier failure says nothing about now. A clock with
+        // no recorded failure (an older build's state, or the cooldown wait) restarts too.
+        let quietSincePrevious = self.store.document.discoveryErrorLastAt.map {
+            now.timeIntervalSince($0) >= self.discoveryTiming.persistentErrorAgeSeconds
+        } ?? true
+        if self.store.document.discoveryErrorSince == nil || quietSincePrevious {
             self.store.document.discoveryErrorSince = now
         }
+        self.store.document.discoveryErrorLastAt = now
         if countFailure && self.isPaired() {
             self.store.document.discoveryFailureCount += 1
         }
@@ -359,6 +396,7 @@ public final class PhotosLibraryEngine {
     private func clearDiscoveryErrors(clearCooldown: Bool) {
         self.store.document.discoveryError = nil
         self.store.document.discoveryErrorSince = nil
+        self.store.document.discoveryErrorLastAt = nil
         self.store.document.discoveryFailureCount = 0
         self.store.document.consecutiveChangeReadFailures = 0
         self.store.document.fullRescanFailureCount = 0
@@ -1131,7 +1169,7 @@ public final class PhotosLibraryEngine {
             guard await self.refreshJournalState() else {
                 if self.canDeliver(generation), self.isDocumentOwned(epoch: epoch) {
                     self.lastError = "dashboard_unavailable"
-                    self.recordDiscoveryError("full_scan:dashboard_unavailable", preserveFullScanOrigin: true)
+                    self.recordDiscoveryError("full_scan:dashboard_unavailable", preserveFullScanOrigin: true, countFailure: false)
                     self.emitDiagnostic(
                         severity: .error,
                         message: "photos full scan failed",
@@ -1309,7 +1347,7 @@ public final class PhotosLibraryEngine {
                     self.store.document.pendingRecoveryScan = true
                 }
                 let next = self.applyRescanFailureCooldown(now: self.discoveryTiming.now())
-                self.recordDiscoveryError(code)
+                self.recordDiscoveryError(code, countFailure: !self.isSelfResolvingDiscoveryError(error))
                 self.emitDiagnostic(
                     severity: .error,
                     message: "photos full scan failed",
@@ -1317,7 +1355,7 @@ public final class PhotosLibraryEngine {
                 )
                 return .cooldown(next)
             }
-            self.recordDiscoveryError(code)
+            self.recordDiscoveryError(code, countFailure: !self.isSelfResolvingDiscoveryError(error))
             self.emitDiagnostic(
                 severity: .error,
                 message: "photos full scan failed",
@@ -1521,7 +1559,7 @@ public final class PhotosLibraryEngine {
                             )
                             discoveryHint = .stopForAlbumCheck
                         } else {
-                            self.recordDiscoveryError("scan_changes:http_422")
+                            self.recordDiscoveryError("scan_changes:http_422", countFailure: false)
                             self.emitDiagnostic(
                                 severity: .error,
                                 message: "photos changes send failed",
@@ -1532,7 +1570,7 @@ public final class PhotosLibraryEngine {
                     } catch let transportError as PhotosLibraryTransportError where transportError == .httpStatus(423) {
                         self.handleTransportError(transportError, logMessage: "photos library delta sync failed")
                         guard self.isDocumentOwned(epoch: epoch) else { return }
-                        self.recordDiscoveryError("scan_changes:http_423", preserveFullScanOrigin: true)
+                        self.recordDiscoveryError("scan_changes:http_423", preserveFullScanOrigin: true, countFailure: false)
                         self.emitDiagnostic(
                             severity: .warning,
                             message: "photos changes send deferred: scan busy",
@@ -1543,7 +1581,7 @@ public final class PhotosLibraryEngine {
                         self.handleTransportError(error, logMessage: "photos library delta sync failed")
                         guard self.isDocumentOwned(epoch: epoch) else { return }
                         let code = "scan_changes:\(self.compactErrorCode(error))"
-                        self.recordDiscoveryError(code)
+                        self.recordDiscoveryError(code, countFailure: !self.isSelfResolvingDiscoveryError(error))
                         self.emitDiagnostic(
                             severity: .error,
                             message: "photos changes send failed",
