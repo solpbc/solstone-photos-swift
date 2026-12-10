@@ -523,6 +523,77 @@ final class PhotosLibraryCoreTests: XCTestCase {
         await engine.libraryChanged()
     }
 
+    // MARK: paging a large change backlog
+
+    private func pagedQueue() -> [PhotosMetadataChanges] {
+        [
+            .delta(addedOrUpdated: [makeSampleAssetRow(id: "p1")], removedIDs: ["gone-1"], token: Data([11]), more: true),
+            .delta(addedOrUpdated: [makeSampleAssetRow(id: "p2")], removedIDs: [], token: Data([12]), more: false),
+        ]
+    }
+
+    func testABacklogIsDeliveredPageByPageEachCheckpointedBeforeTheNextRead() async {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+        let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        media.changeResults = self.pagedQueue()
+
+        await engine.libraryChanged()
+
+        XCTAssertEqual(transport.scanChanges.map { $0.addedOrUpdated.map(\.id) }, [["p1"], ["p2"]])
+        XCTAssertEqual(transport.scanChanges.first?.removedIDs, ["gone-1"])
+        // The second read starts from page 1's checkpoint, so page 1 was saved first.
+        XCTAssertEqual(Array(media.changeFetchTokens.prefix(2)), [Data([1]), Data([11])])
+        XCTAssertEqual(engine.document.changeToken, Data([12]))
+        XCTAssertFalse(engine.document.pendingRecoveryScan)
+        XCTAssertNil(engine.document.discoveryError)
+    }
+
+    func testAFailedPageKeepsItsPlaceAndDoesNotReadAhead() async {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+        let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        media.changeResults = self.pagedQueue()
+        transport.scanChangesError = URLError(.networkConnectionLost)
+
+        await engine.libraryChanged()
+
+        XCTAssertEqual(media.changeFetchTokens, [Data([1])])
+        XCTAssertEqual(media.changeResults.count, 1, "page 2 must not be read after page 1 failed")
+        XCTAssertEqual(engine.document.changeToken, Data([1]))
+        XCTAssertFalse(engine.document.pendingRecoveryScan)
+    }
+
+    func testPausingDuringAPageStopsBeforeTheNextPage() async {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+        let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        media.changeResults = self.pagedQueue()
+        transport.onScanChanges = { engine.pause() }
+
+        await engine.libraryChanged()
+
+        XCTAssertEqual(media.changeFetchTokens.count, 1)
+        XCTAssertEqual(media.changeResults.count, 1, "a paused source must not read the next page")
+        XCTAssertEqual(transport.scanChanges.count, 1)
+    }
+
+    func testALastPageEndsTheReadAsBefore() async {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
+        let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        media.changeResults = [
+            .delta(addedOrUpdated: [makeSampleAssetRow(id: "only")], removedIDs: [], token: Data([21])),
+            .delta(addedOrUpdated: [makeSampleAssetRow(id: "never")], removedIDs: [], token: Data([22])),
+        ]
+
+        await engine.libraryChanged()
+
+        XCTAssertEqual(media.changeFetchTokens, [Data([1])])
+        XCTAssertEqual(transport.scanChanges.count, 1)
+        XCTAssertEqual(engine.document.changeToken, Data([21]))
+    }
+
     func testSelfResolvingFailuresNeverCountButEscalateAfterADayWithoutSuccess() async {
         let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
         let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)

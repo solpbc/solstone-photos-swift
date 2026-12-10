@@ -1469,7 +1469,7 @@ public final class PhotosLibraryEngine {
                 self.emitDiagnostic(
                     severity: .warning,
                     message: "photos delta exceeds change limit",
-                    detail: "changed=\(changedCount) action=full_scan"
+                    detail: "changed=\(changedCount) scope=single_change action=full_scan"
                 )
                 discoveryHint = await self.attemptRecoveryFullScan(reason: "delta_too_large", generation: generation)
             case .failed(let domain, let code, _):
@@ -1488,12 +1488,13 @@ public final class PhotosLibraryEngine {
                 } else {
                     discoveryHint = .retry
                 }
-            case .delta(let addedOrUpdated, let removedIDs, let nextToken):
+            case .delta(let addedOrUpdated, let removedIDs, let nextToken, let more):
                 if !addedOrUpdated.isEmpty || !removedIDs.isEmpty {
+                    let pageNote = more ? " more=true" : ""
                     self.emitDiagnostic(
                         severity: .info,
                         message: "photos change check",
-                        detail: "added=\(addedOrUpdated.count) removed=\(removedIDs.count)"
+                        detail: "added=\(addedOrUpdated.count) removed=\(removedIDs.count)\(pageNote)"
                     )
                     do {
                         let smartAlbums = try? await self.media.fetchSmartAlbumCatalog()
@@ -1520,8 +1521,13 @@ public final class PhotosLibraryEngine {
                         self.emitDiagnostic(
                             severity: .info,
                             message: "photos changes sent",
-                            detail: "added=\(addedOrUpdated.count) removed=\(removedIDs.count)"
+                            detail: "added=\(addedOrUpdated.count) removed=\(removedIDs.count)\(pageNote)"
                         )
+                        if more {
+                            // This page is checkpointed; read the next one in a fresh pass, which
+                            // re-runs every enabled, paused, access and pairing guard first.
+                            self.hasPendingLibraryChange = true
+                        }
                         discoveryHint = .healthy
                     } catch let transportError as PhotosLibraryTransportError where transportError == .httpStatus(404) {
                         self.handleTransportError(transportError, logMessage: "photos library delta sync failed")

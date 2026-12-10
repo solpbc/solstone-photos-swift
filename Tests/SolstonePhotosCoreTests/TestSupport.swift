@@ -56,6 +56,7 @@ final class FakePhotosMedia: PhotosLibraryMediaAccess, @unchecked Sendable {
     var scanRows: [PhotosScanAssetRow] = []
     var scanToken: Data? = Data("tok-1".utf8)
     var changeResults: [PhotosMetadataChanges] = []
+    var changeFetchTokens: [Data?] = []
     var exportResults: [String: PhotosCopyExportResult] = [:]
     var exportNetworkResults: [String: PhotosCopyExportResult] = [:]
     var exportCalls: [(id: String, allowNetwork: Bool)] = []
@@ -96,6 +97,7 @@ final class FakePhotosMedia: PhotosLibraryMediaAccess, @unchecked Sendable {
     }
 
     func fetchMetadataChanges(since token: Data?) async -> PhotosMetadataChanges {
+        self.changeFetchTokens.append(token)
         guard !self.changeResults.isEmpty else {
             return .delta(addedOrUpdated: [], removedIDs: [], token: token)
         }
@@ -142,6 +144,7 @@ final class FakePhotosTransport: PhotosLibraryTransport, @unchecked Sendable {
     var dashboardFetchCount = 0
     var scanStartError: (any Error)?
     var scanChangesError: (any Error)?
+    var onScanChanges: (@MainActor @Sendable () -> Void)?
     var copyReply: (@Sendable (PhotosCopyUploadPayload) async throws -> PhotosCopyReceipt)?
     var pauseCount = 0
     var resumeCount = 0
@@ -163,6 +166,7 @@ final class FakePhotosTransport: PhotosLibraryTransport, @unchecked Sendable {
 
     func postScanChanges(_ payload: PhotosScanChangesPayload) async throws {
         self.scanChanges.append(payload)
+        if let hook = self.onScanChanges { await hook() }
         if let err = self.scanChangesError { throw err }
     }
 

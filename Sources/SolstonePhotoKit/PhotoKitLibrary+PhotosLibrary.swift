@@ -182,27 +182,35 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
         return (visible, Array(hiddenOrGone))
     }
 
+    /// Reads the next page of library changes and reports every touched asset's current
+    /// state: a row when it is visible now, a removal otherwise. A large backlog arrives as
+    /// several pages (`more == true`), each checkpointed on its own, instead of a full rescan;
+    /// only a single change too large for one request still asks for one.
     public func fetchMetadataChanges(since token: Data?) async -> PhotosMetadataChanges {
         guard !Task.isCancelled else { return .cancelled }
-        let delta = await self.changes(since: token)
+        let paged = await self.pagedChanges(
+            since: token,
+            maxChanged: PhotosLibraryWire.maxDeltaRowsForChanges,
+            maxDeleted: PhotosLibraryWire.maxDeltaDeletedForChanges
+        )
         guard !Task.isCancelled else { return .cancelled }
-        switch delta {
+        switch paged {
         case .expired(let reason):
             return .expired(reason: reason.rawValue)
         case .failed(let failure):
             return .failed(domain: failure.domain, code: failure.code, summary: failure.summary)
-        case .delta(let inserted, let updated, let deleted, let nextToken):
-            if let overflow = Self.deltaOverflowCount(inserted: inserted, updated: updated, deleted: deleted) {
-                return .tooLarge(changedCount: overflow)
-            }
-            let changedIDs = Array(Set(inserted + updated)).sorted()
-            let uniqueDeleted = Array(Set(deleted)).sorted()
-            if changedIDs.isEmpty {
-                return .delta(addedOrUpdated: [], removedIDs: uniqueDeleted, token: nextToken)
+        case .tooLarge(let count):
+            return .tooLarge(changedCount: count)
+        case .page(let page, let nextToken, let more):
+            let touched = page.touched
+            if touched.isEmpty {
+                return .delta(addedOrUpdated: [], removedIDs: [], token: nextToken, more: more)
             }
             return await Self.runOffMain {
+                // Deleted identifiers are fetched too: an asset deleted earlier in history
+                // may be visible again now, and its current state is what the journal needs.
                 let fetched = PHAsset.fetchAssets(
-                    withLocalIdentifiers: changedIDs,
+                    withLocalIdentifiers: touched,
                     options: Self.photosMetadataFetchOptions(extended: true)
                 )
                 var fetchedAssets: [PHAsset] = []
@@ -218,7 +226,7 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
                 }
                 guard !stoppedForCancel, !Task.isCancelled else { return .cancelled }
                 guard let partitioned = Self.filterVisibleChangedAssets(
-                    requestedIDs: changedIDs,
+                    requestedIDs: touched,
                     fetched: fetchedAssets,
                     id: \.localIdentifier,
                     isHidden: \.isHidden,
@@ -228,6 +236,7 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
                 }
                 let visibleAssets = partitioned.visible
                 let visibleIDs = Set(visibleAssets.map(\.localIdentifier))
+                let removed = page.partition(visible: visibleIDs).removedIDs
                 let memberships = Self.collectAlbumMemberships(visibleIDs: visibleIDs)
                 guard !Task.isCancelled else { return .cancelled }
                 let cloudIDs = self.resolveCloudIdentifiers(for: visibleAssets.map(\.localIdentifier))
@@ -247,8 +256,7 @@ extension PhotoKitLibrary: PhotosLibraryMediaAccess {
                         formatter: formatter
                     ))
                 }
-                let removed = Array(Set(uniqueDeleted + partitioned.hiddenOrGone)).sorted()
-                return .delta(addedOrUpdated: rows, removedIDs: removed, token: nextToken)
+                return .delta(addedOrUpdated: rows, removedIDs: removed, token: nextToken, more: more)
             }
         }
     }

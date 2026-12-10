@@ -218,6 +218,63 @@ public nonisolated final class PhotoKitLibrary: NSObject, PHPhotoLibraryChangeOb
         }
     }
 
+    /// Reads one page of persistent asset change history since `token` off the main thread:
+    /// changes are admitted in order until one would push the page past the caps, and the
+    /// returned token is the last admitted change's, so the next read resumes exactly there.
+    func pagedChanges(since token: Data?, maxChanged: Int, maxDeleted: Int) async -> PhotoKitPagedChanges {
+        guard let token else {
+            self.log.notice("photokit change history reset: reason=\(PhotoKitChangeExpiryReason.missingCursor.rawValue, privacy: .public)")
+            return .expired(.missingCursor)
+        }
+        let log = self.log
+        return await Self.runOffMain {
+            guard let stored = try? NSKeyedUnarchiver.unarchivedObject(ofClass: PHPersistentChangeToken.self, from: token) else {
+                log.notice("photokit change history reset: reason=\(PhotoKitChangeExpiryReason.unreadableCursor.rawValue, privacy: .public)")
+                return .expired(.unreadableCursor)
+            }
+            do {
+                // AnyIterator boxes the iterator, so each call advances it whatever its own semantics.
+                let history = AnyIterator(try self.library.fetchPersistentChanges(since: stored).makeIterator())
+                let collected = try PhotoChangePage<PHPersistentChangeToken>.collect(
+                    maxChanged: maxChanged,
+                    maxDeleted: maxDeleted
+                ) {
+                    guard let change = history.next() else { return nil }
+                    let details = try change.changeDetails(for: .asset)
+                    return PhotoChangeRecord(
+                        inserted: Array(details.insertedLocalIdentifiers),
+                        updated: Array(details.updatedLocalIdentifiers),
+                        deleted: Array(details.deletedLocalIdentifiers),
+                        token: change.changeToken
+                    )
+                }
+                switch collected {
+                case .tooLarge(let count):
+                    return .tooLarge(count: count)
+                case .page(let page, let more):
+                    let archived = page.mapCheckpoint { Self.archiveToken($0) }
+                    if page.checkpoint != nil, archived.checkpoint == nil {
+                        log.notice("photokit change history reset: reason=\(PhotoKitChangeExpiryReason.archiveFailed.rawValue, privacy: .public)")
+                        return .expired(.archiveFailed)
+                    }
+                    // Nothing admitted: stay at the stored position.
+                    return .page(archived, token: archived.checkpoint ?? token, more: more)
+                }
+            } catch let error as NSError {
+                switch Self.classifyChangeError(error) {
+                case .expired(let reason):
+                    log.notice("photokit change history reset: reason=\(reason.rawValue, privacy: .public)")
+                    return .expired(reason)
+                case .failed(let failure):
+                    log.error("photokit change read failed: domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)")
+                    return .failed(failure)
+                case .delta:
+                    return .failed(PhotoKitChangeReadError(domain: error.domain, code: error.code, summary: error.localizedDescription))
+                }
+            }
+        }
+    }
+
     public func currentToken() -> Data? {
         Self.archiveToken(self.library.currentChangeToken)
     }
@@ -256,4 +313,12 @@ public nonisolated final class PhotoKitLibrary: NSObject, PHPhotoLibraryChangeOb
             listener(state)
         }
     }
+}
+
+/// Result of reading one page of PhotoKit persistent change history.
+nonisolated enum PhotoKitPagedChanges: Sendable {
+    case page(PhotoChangePage<Data>, token: Data, more: Bool)
+    case tooLarge(count: Int)
+    case expired(PhotoKitChangeExpiryReason)
+    case failed(PhotoKitChangeReadError)
 }

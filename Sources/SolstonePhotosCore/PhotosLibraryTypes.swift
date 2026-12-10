@@ -171,8 +171,11 @@ public nonisolated struct PhotosFullScanSummary: Equatable, Sendable {
 
 /// Result of querying incremental `PHPersistentChangeToken` metadata deltas.
 public nonisolated enum PhotosMetadataChanges: Equatable, Sendable {
-    case delta(addedOrUpdated: [PhotosScanAssetRow], removedIDs: [String], token: Data?)
+    /// One page of changes. `more` is true when history continues past `token`, so the
+    /// caller should read again once this page is delivered.
+    case delta(addedOrUpdated: [PhotosScanAssetRow], removedIDs: [String], token: Data?, more: Bool = false)
     case expired(reason: String)
+    /// A single change touches more assets than one request carries.
     case tooLarge(changedCount: Int)
     case cancelled
     case failed(domain: String, code: Int, summary: String)
