@@ -504,8 +504,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                     ageThreshold: persistentErrorAgeSeconds
                 )
                 return Self(
-                    sourceState: persistent ? .needsAttention : .active,
-                    tileSubtext: vocabulary.scanFailedTile,
+                    sourceState: persistent ? .needsAttention : .enrolling,
+                    tileSubtext: persistent ? vocabulary.scanFailedTile : vocabulary.tileScanning,
                     showsTileSubtext: true,
                     tileControl: .none,
                     pageSubline: persistent ? nil : vocabulary.scanFailedReason,
@@ -640,8 +640,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
         if hasDiscoveryError {
             if abortedPreChoiceScan {
                 return Self(
-                    sourceState: persistentFailure ? .needsAttention : .active,
-                    tileSubtext: vocabulary.scanFailedTile,
+                    sourceState: persistentFailure ? .needsAttention : .enrolling,
+                    tileSubtext: persistentFailure ? vocabulary.scanFailedTile : vocabulary.tileScanning,
                     showsTileSubtext: true,
                     tileControl: .none,
                     pageSubline: persistentFailure ? nil : vocabulary.scanFailedReason,

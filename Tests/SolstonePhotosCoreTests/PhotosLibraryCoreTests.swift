@@ -601,8 +601,18 @@ final class PhotosLibraryCoreTests: XCTestCase {
         let failures: [any Error] = [
             PhotosLibraryTransportError.unpaired,
             URLError(.networkConnectionLost),
+            URLError(.notConnectedToInternet),
+            URLError(.cannotFindHost),
+            URLError(.dnsLookupFailed),
+            URLError(.dataNotAllowed),
+            URLError(.internationalRoamingOff),
+            URLError(.callIsActive),
             PhotosLibraryTransportError.httpStatus(423),
             PhotosLibraryTransportError.httpStatus(422),
+            PhotosLibraryTransportError.httpStatus(429),
+            PhotosLibraryTransportError.httpStatus(502),
+            PhotosLibraryTransportError.httpStatus(503),
+            PhotosLibraryTransportError.httpStatus(504),
             URLError(.cancelled),
             CancellationError(),
             URLError(.cannotConnectToHost),
@@ -643,7 +653,11 @@ final class PhotosLibraryCoreTests: XCTestCase {
     }
 
     func testFailuresARetryWontFixStillEscalateAfterThreeStrikes() async {
-        for failure: any Error in [PhotosLibraryTransportError.httpStatus(500), URLError(.timedOut)] {
+        for failure: any Error in [
+            PhotosLibraryTransportError.httpStatus(500),
+            PhotosLibraryTransportError.httpStatus(408),
+            URLError(.timedOut),
+        ] {
             let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
             let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
             defer { try? FileManager.default.removeItem(at: dir) }
@@ -697,7 +711,7 @@ final class PhotosLibraryCoreTests: XCTestCase {
 
     func testFullScanPathClassifiesJournalBusyLikeTheChangesPath() async {
         let clock = ClockBox(Date(timeIntervalSince1970: 1_796_600_000))
-        for (status, counted) in [(423, false), (422, false), (500, true)] {
+        for (status, counted) in [(423, false), (422, false), (429, false), (502, false), (503, false), (504, false), (408, true), (500, true)] {
             let (dir, engine, media, transport) = self.makeChangesEngine(clock: clock)
             defer { try? FileManager.default.removeItem(at: dir) }
             media.scanRows = [makeSampleAssetRow(id: "a1")]
@@ -732,6 +746,68 @@ final class PhotosLibraryCoreTests: XCTestCase {
         XCTAssertNotEqual(view.pageSubline, self.vocab.steadyLine(canWiden: false))
         doc.discoveryErrorLastAt = now.addingTimeInterval(24 * 60 * 60)
         XCTAssertTrue(PhotosLibraryViewState.isPersistentDiscoveryFailure(document: doc, now: now))
+    }
+
+    func testNonPersistentInitialAndPreChoiceScanFailuresStayEnrollingOnHome() {
+        let now = Date(timeIntervalSince1970: 1_796_600_000)
+        // Step 5: initial scan not yet complete, non-persistent error stays `.enrolling` + `tileScanning`
+        // while the page honestly explains the retry.
+        var initialDoc = PhotosLibraryDocument(everEnabled: true, enabled: true, scanComplete: false)
+        initialDoc.discoveryError = "full_scan:http_503"
+        initialDoc.discoveryErrorSince = now
+        initialDoc.discoveryErrorLastAt = now
+        let calmInitial = PhotosLibraryViewState.resolve(
+            paired: true, access: .full, capability: .listed, document: initialDoc,
+            isScanning: false, scanChecked: 0, scanTotal: 0,
+            journal: nil, lastPromptResult: nil, vocabulary: self.vocab, now: now
+        )
+        XCTAssertEqual(calmInitial.sourceState, .enrolling)
+        XCTAssertEqual(calmInitial.tileSubtext, self.vocab.tileScanning)
+        XCTAssertEqual(calmInitial.pageSubline, self.vocab.scanFailedReason)
+        XCTAssertNil(calmInitial.pageReason)
+        XCTAssertEqual(calmInitial.primaryAction, .none)
+
+        // Persistent initial scan failure still escalates to `.needsAttention` + `scanFailedTile` + `.checkNow`.
+        initialDoc.discoveryFailureCount = 3
+        let persistentInitial = PhotosLibraryViewState.resolve(
+            paired: true, access: .full, capability: .listed, document: initialDoc,
+            isScanning: false, scanChecked: 0, scanTotal: 0,
+            journal: nil, lastPromptResult: nil, vocabulary: self.vocab, now: now
+        )
+        XCTAssertEqual(persistentInitial.sourceState, .needsAttention)
+        XCTAssertEqual(persistentInitial.tileSubtext, self.vocab.scanFailedTile)
+        XCTAssertNil(persistentInitial.pageSubline)
+        XCTAssertEqual(persistentInitial.pageReason, self.vocab.scanFailedReason)
+        XCTAssertEqual(persistentInitial.primaryAction, .checkNow)
+
+        // Step 8a: aborted pre-choice scan (`pendingRecoveryScan` while no range has been chosen yet).
+        var preChoiceDoc = PhotosLibraryDocument(everEnabled: true, enabled: true, scanComplete: true)
+        preChoiceDoc.discoveryError = "full_scan:http_503"
+        preChoiceDoc.discoveryErrorSince = now
+        preChoiceDoc.discoveryErrorLastAt = now
+        preChoiceDoc.pendingRecoveryScan = true
+        let calmPreChoice = PhotosLibraryViewState.resolve(
+            paired: true, access: .full, capability: .listed, document: preChoiceDoc,
+            isScanning: false, scanChecked: 0, scanTotal: 0,
+            journal: nil, lastPromptResult: nil, vocabulary: self.vocab, now: now
+        )
+        XCTAssertEqual(calmPreChoice.sourceState, .enrolling)
+        XCTAssertEqual(calmPreChoice.tileSubtext, self.vocab.tileScanning)
+        XCTAssertEqual(calmPreChoice.pageSubline, self.vocab.scanFailedReason)
+        XCTAssertNil(calmPreChoice.pageReason)
+        XCTAssertEqual(calmPreChoice.primaryAction, .none)
+
+        preChoiceDoc.discoveryFailureCount = 3
+        let persistentPreChoice = PhotosLibraryViewState.resolve(
+            paired: true, access: .full, capability: .listed, document: preChoiceDoc,
+            isScanning: false, scanChecked: 0, scanTotal: 0,
+            journal: nil, lastPromptResult: nil, vocabulary: self.vocab, now: now
+        )
+        XCTAssertEqual(persistentPreChoice.sourceState, .needsAttention)
+        XCTAssertEqual(persistentPreChoice.tileSubtext, self.vocab.scanFailedTile)
+        XCTAssertNil(persistentPreChoice.pageSubline)
+        XCTAssertEqual(persistentPreChoice.pageReason, self.vocab.scanFailedReason)
+        XCTAssertEqual(persistentPreChoice.primaryAction, .checkNow)
     }
 
 }

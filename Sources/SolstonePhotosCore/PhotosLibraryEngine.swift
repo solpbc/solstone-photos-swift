@@ -350,10 +350,19 @@ public final class PhotosLibraryEngine {
         if error is CancellationError { return true }
         if let urlError = error as? URLError {
             switch urlError.code {
-            // The transport dials the local tunnel port: these are the tunnel dropping under a
-            // live request, or the task carrying it being cancelled. A timeout is not here: the
-            // journal took the request and did not answer, which a retry may not fix.
-            case .cancelled, .networkConnectionLost, .cannotConnectToHost:
+            // The transport dials the local tunnel port or upstream link: these are the link
+            // dropping, offline/DNS/radio unavailability, or the task being cancelled. A timeout
+            // (or HTTP 408) is not here: the journal took the request and did not answer, which a
+            // retry may not fix.
+            case .cancelled,
+                 .networkConnectionLost,
+                 .cannotConnectToHost,
+                 .notConnectedToInternet,
+                 .cannotFindHost,
+                 .dnsLookupFailed,
+                 .dataNotAllowed,
+                 .internationalRoamingOff,
+                 .callIsActive:
                 return true
             default:
                 return false
@@ -364,7 +373,7 @@ public final class PhotosLibraryEngine {
             case .unpaired:
                 return self.isPaired()
             case .httpStatus(let code):
-                return code == 422 || code == 423
+                return code == 422 || code == 423 || code == 429 || code == 502 || code == 503 || code == 504
             case .sendNotAdmitted, .invalidURL, .payloadTooLarge, .higherFidelityPeerActive, .decodeFailed:
                 return false
             }
