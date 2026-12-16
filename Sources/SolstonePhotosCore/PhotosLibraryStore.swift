@@ -13,6 +13,7 @@ public nonisolated struct PhotosLibraryDocument: Codable, Equatable, Sendable {
     public var enabled = false
     public var paused = false
     public var pendingJournalPause: Bool?
+    public var pendingJournalTurnOff = false
     public var scanComplete = false
     public var itemsChecked = 0
     public var itemsTotal = 0
@@ -43,6 +44,7 @@ public nonisolated struct PhotosLibraryDocument: Codable, Equatable, Sendable {
         enabled: Bool = false,
         paused: Bool = false,
         pendingJournalPause: Bool? = nil,
+        pendingJournalTurnOff: Bool = false,
         scanComplete: Bool = false,
         itemsChecked: Int = 0,
         itemsTotal: Int = 0,
@@ -69,6 +71,7 @@ public nonisolated struct PhotosLibraryDocument: Codable, Equatable, Sendable {
         self.enabled = enabled
         self.paused = paused
         self.pendingJournalPause = pendingJournalPause
+        self.pendingJournalTurnOff = pendingJournalTurnOff
         self.scanComplete = scanComplete
         self.itemsChecked = itemsChecked
         self.itemsTotal = itemsTotal
@@ -98,6 +101,7 @@ public nonisolated struct PhotosLibraryDocument: Codable, Equatable, Sendable {
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         self.paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
         self.pendingJournalPause = try c.decodeIfPresent(Bool.self, forKey: .pendingJournalPause)
+        self.pendingJournalTurnOff = try c.decodeIfPresent(Bool.self, forKey: .pendingJournalTurnOff) ?? false
         self.scanComplete = try c.decodeIfPresent(Bool.self, forKey: .scanComplete) ?? false
         self.itemsChecked = try c.decodeIfPresent(Int.self, forKey: .itemsChecked) ?? 0
         self.itemsTotal = try c.decodeIfPresent(Int.self, forKey: .itemsTotal) ?? 0

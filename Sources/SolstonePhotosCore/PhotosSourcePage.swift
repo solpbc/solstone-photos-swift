@@ -204,6 +204,7 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
     public let isPaused: Bool
     public let showsOpenJournalDoor: Bool
     public let showsWaitingForJournalUpdate: Bool
+    public let showsTurnOff: Bool
 
     public init(
         sourceState: PhotosSourceState,
@@ -217,7 +218,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
         showsPauseResume: Bool,
         isPaused: Bool,
         showsOpenJournalDoor: Bool,
-        showsWaitingForJournalUpdate: Bool
+        showsWaitingForJournalUpdate: Bool,
+        showsTurnOff: Bool = false
     ) {
         self.sourceState = sourceState
         self.tileSubtext = tileSubtext
@@ -231,6 +233,7 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
         self.isPaused = isPaused
         self.showsOpenJournalDoor = showsOpenJournalDoor
         self.showsWaitingForJournalUpdate = showsWaitingForJournalUpdate
+        self.showsTurnOff = showsTurnOff
     }
 
     public static func isPersistentDiscoveryFailure(
@@ -267,11 +270,11 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
         persistentErrorAgeSeconds: TimeInterval = 24 * 60 * 60
     ) -> Self {
         let everOn = document.everEnabled
-        let turnedOffInJournal = journal?.state == "off"
+        let turnedOff = journal?.state == "off" || document.pendingJournalTurnOff
         let journalTooOld = paired && capability == .notListed
 
         // 1. Access revoked or narrowed after having been turned on -> needs attention.
-        if everOn && !turnedOffInJournal && document.enabled {
+        if everOn && !turnedOff && document.enabled {
             if access == .limited {
                 return Self(
                     sourceState: .needsAttention,
@@ -285,7 +288,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                     showsPauseResume: false,
                     isPaused: document.paused,
                     showsOpenJournalDoor: paired && capability == .listed,
-                    showsWaitingForJournalUpdate: journalTooOld
+                    showsWaitingForJournalUpdate: journalTooOld,
+                    showsTurnOff: true
                 )
             }
             if access == .restricted {
@@ -301,7 +305,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                     showsPauseResume: false,
                     isPaused: document.paused,
                     showsOpenJournalDoor: paired && capability == .listed,
-                    showsWaitingForJournalUpdate: journalTooOld
+                    showsWaitingForJournalUpdate: journalTooOld,
+                    showsTurnOff: true
                 )
             }
             if access == .denied {
@@ -317,13 +322,14 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                     showsPauseResume: false,
                     isPaused: document.paused,
                     showsOpenJournalDoor: paired && capability == .listed,
-                    showsWaitingForJournalUpdate: journalTooOld
+                    showsWaitingForJournalUpdate: journalTooOld,
+                    showsTurnOff: true
                 )
             }
         }
 
-        // 2. Turned off in journal -> off state, with journal door and re-entry button.
-        if turnedOffInJournal {
+        // 2. Turned off in journal (or turn-off queued locally) -> off state, with journal door and re-entry button.
+        if turnedOff {
             let canScanDirectly = paired && !journalTooOld && access == .full
             let action: PrimaryAction = (!paired || journalTooOld) ? .none : (canScanDirectly ? .scanLibrary : .turnOn)
             return Self(
@@ -338,7 +344,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                 showsPauseResume: false,
                 isPaused: false,
                 showsOpenJournalDoor: paired && capability == .listed,
-                showsWaitingForJournalUpdate: journalTooOld
+                showsWaitingForJournalUpdate: journalTooOld,
+                showsTurnOff: false
             )
         }
 
@@ -472,7 +479,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                 showsPauseResume: false,
                 isPaused: document.paused,
                 showsOpenJournalDoor: paired && capability == .listed,
-                showsWaitingForJournalUpdate: false
+                showsWaitingForJournalUpdate: false,
+                showsTurnOff: true
             )
         }
 
@@ -493,7 +501,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                     showsPauseResume: false,
                     isPaused: false,
                     showsOpenJournalDoor: false,
-                    showsWaitingForJournalUpdate: true
+                    showsWaitingForJournalUpdate: true,
+                    showsTurnOff: false
                 )
             }
             if !isScanning && document.discoveryError != nil {
@@ -515,7 +524,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                     showsPauseResume: false,
                     isPaused: false,
                     showsOpenJournalDoor: false,
-                    showsWaitingForJournalUpdate: false
+                    showsWaitingForJournalUpdate: false,
+                    showsTurnOff: true
                 )
             }
             let checked = max(scanChecked, journal?.scan.itemsChecked ?? document.itemsChecked)
@@ -532,7 +542,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                 showsPauseResume: false,
                 isPaused: false,
                 showsOpenJournalDoor: false,
-                showsWaitingForJournalUpdate: false
+                showsWaitingForJournalUpdate: false,
+                showsTurnOff: true
             )
         }
 
@@ -560,7 +571,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                 showsPauseResume: false,
                 isPaused: false,
                 showsOpenJournalDoor: false,
-                showsWaitingForJournalUpdate: journalTooOld
+                showsWaitingForJournalUpdate: journalTooOld,
+                showsTurnOff: !journalTooOld
             )
         }
 
@@ -578,7 +590,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                 showsPauseResume: true,
                 isPaused: true,
                 showsOpenJournalDoor: paired && capability == .listed,
-                showsWaitingForJournalUpdate: journalTooOld
+                showsWaitingForJournalUpdate: journalTooOld,
+                showsTurnOff: true
             )
         }
 
@@ -617,7 +630,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                     showsPauseResume: true,
                     isPaused: false,
                     showsOpenJournalDoor: paired && capability == .listed,
-                    showsWaitingForJournalUpdate: journalTooOld
+                    showsWaitingForJournalUpdate: journalTooOld,
+                    showsTurnOff: true
                 )
             }
             return Self(
@@ -632,7 +646,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                 showsPauseResume: true,
                 isPaused: false,
                 showsOpenJournalDoor: paired && capability == .listed,
-                showsWaitingForJournalUpdate: journalTooOld
+                showsWaitingForJournalUpdate: journalTooOld,
+                showsTurnOff: true
             )
         }
 
@@ -651,7 +666,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                     showsPauseResume: false,
                     isPaused: false,
                     showsOpenJournalDoor: paired && capability == .listed,
-                    showsWaitingForJournalUpdate: journalTooOld
+                    showsWaitingForJournalUpdate: journalTooOld,
+                    showsTurnOff: true
                 )
             }
             return Self(
@@ -668,7 +684,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
                 showsPauseResume: true,
                 isPaused: false,
                 showsOpenJournalDoor: paired && capability == .listed,
-                showsWaitingForJournalUpdate: journalTooOld
+                showsWaitingForJournalUpdate: journalTooOld,
+                showsTurnOff: true
             )
         }
 
@@ -686,7 +703,8 @@ public nonisolated struct PhotosLibraryViewState: Equatable, Sendable {
             showsPauseResume: true,
             isPaused: false,
             showsOpenJournalDoor: paired && capability == .listed,
-            showsWaitingForJournalUpdate: journalTooOld
+            showsWaitingForJournalUpdate: journalTooOld,
+            showsTurnOff: true
         )
     }
 }

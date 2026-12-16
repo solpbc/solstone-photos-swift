@@ -24,6 +24,7 @@ public nonisolated protocol PhotosLibraryTransport: Sendable {
     func fetchDashboardStateResult() async -> PhotosDashboardFetchResult
     func postPause() async throws
     func postResume() async throws
+    func postTurnOff() async throws -> PhotosJournalDashboardSummary?
 }
 
 public nonisolated extension PhotosLibraryTransport {
@@ -36,6 +37,7 @@ public nonisolated extension PhotosLibraryTransport {
     }
     func postPause() async throws {}
     func postResume() async throws {}
+    func postTurnOff() async throws -> PhotosJournalDashboardSummary? { nil }
 }
 
 /// Typed transport error surfaced by `PhotosLibraryTransport` implementations.

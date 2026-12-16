@@ -161,6 +161,10 @@ public final class PhotosLibraryEngine {
     @ObservationIgnored private var foregroundActive = true
     @ObservationIgnored private var workGeneration = 0
     @ObservationIgnored private var sendingPauseChoice = false
+    @ObservationIgnored private var turningOffCount = 0
+    @ObservationIgnored private var sendingTurnOff = false
+    @ObservationIgnored private var activatingScanEpoch: UInt64?
+    @ObservationIgnored private var lifecycleWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
     @ObservationIgnored private var moreCopiesReady = false
     @ObservationIgnored private var unavailableInPass: Set<String> = []
     @ObservationIgnored public private(set) var retrySeconds = 5
@@ -537,29 +541,50 @@ public final class PhotosLibraryEngine {
             }
             return false
         case .ok(let summary):
+            if summary.state == "off" && self.activatingScanEpoch == self.pairingEpoch {
+                return true
+            }
             self.journalSummary = summary
+            var shouldClearOutbox = false
             if summary.state == "off" && self.store.document.enabled {
                 self.pairingEpoch &+= 1
                 self.media.setPhotosLibraryObserving(false)
                 self.store.document.enabled = false
                 self.store.document.pendingJournalPause = nil
+                self.store.document.pendingJournalTurnOff = false
                 self.store.document.paused = false
                 self.store.document.scanComplete = false
                 self.store.document.changeToken = nil
                 self.clearDiscoveryErrors(clearCooldown: true)
+                shouldClearOutbox = true
+            } else if summary.state == "off"
+                && self.store.document.pendingJournalTurnOff
+                && self.turningOffCount == 0
+                && !self.sendingTurnOff
+                && !self.hasActiveWork
+                && !self.hasActiveBackgroundLoops
+            {
+                self.store.document.pendingJournalTurnOff = false
+                self.syncStore()
             } else if self.store.document.enabled && self.store.document.pendingJournalPause == nil {
                 let journalPaused = (summary.state == "paused")
                 if self.store.document.paused != journalPaused {
                     self.store.document.paused = journalPaused
                 }
+                self.syncStore()
+            } else {
+                self.syncStore()
             }
-            self.syncStore()
+            if shouldClearOutbox {
+                await self.outbox?.clearQueued()
+            }
             return true
         }
     }
 
     public var wantsBackgroundRefresh: Bool {
-        self.document.enabled && self.isPaired() && self.media.photosAccess() == .full
+        ((self.document.enabled && self.media.photosAccess() == .full) || self.document.pendingJournalTurnOff)
+            && self.isPaired()
     }
 
     public func setForegroundActive(_ active: Bool) {
@@ -692,8 +717,49 @@ public final class PhotosLibraryEngine {
         return self.canDeliver(generation)
     }
 
+    private var hasActiveWork: Bool {
+        self.isScanning || self.isSyncingCopies || self.isHandlingLibraryChange || self.grantRunning
+    }
+
+    private var hasActiveBackgroundLoops: Bool {
+        self.foregroundLoopTask != nil || self.changeLoopTask != nil
+    }
+
+    private func notifyLifecycleWaiters() {
+        guard !self.lifecycleWaiters.isEmpty else { return }
+        let waiters = self.lifecycleWaiters
+        self.lifecycleWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume()
+        }
+    }
+
+    private func waitForLifecycleChange() async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    self.lifecycleWaiters.append((id: id, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let index = self.lifecycleWaiters.firstIndex(where: { $0.id == id }) {
+                    let waiter = self.lifecycleWaiters.remove(at: index)
+                    waiter.continuation.resume()
+                }
+            }
+        }
+    }
+
     private func scheduleCheck(after delay: Duration, copiesOnly: Bool = false) {
-        guard self.foregroundActive, !self.isUITestFixture, self.isPaired(), self.document.enabled else { return }
+        guard self.foregroundActive, !self.isUITestFixture, self.isPaired(),
+              self.document.enabled || self.document.pendingJournalTurnOff
+        else { return }
         self.nextCheck?.cancel()
         self.lastScheduledDelay = delay
         self.nextCheck = Task { [weak self] in
@@ -790,6 +856,7 @@ public final class PhotosLibraryEngine {
             self.grantAllowLargeRescan = true
             self.grantSawOutbox = false
             self.leaseMore = false
+            self.notifyLifecycleWaiters()
         }
         while !Task.isCancelled, !self.foregroundActive,
               let active = self.foregroundLoopTask ?? self.changeLoopTask
@@ -806,7 +873,7 @@ public final class PhotosLibraryEngine {
         self.lastError = nil
         self.moreCopiesReady = false
         self.unavailableInPass.removeAll()
-        await self.runForegroundOnce(inlineChanges: true)
+        await self.runForegroundOnce(inlineChanges: true, fromGrant: true)
         while self.moreCopiesReady && !self.foregroundActive && self.canDeliver(generation) {
             self.moreCopiesReady = false
             await self.pollAndDeliverWantedCopies()
@@ -814,7 +881,10 @@ public final class PhotosLibraryEngine {
         if self.grantSawOutbox, let outbox = self.outbox {
             await self.waitForSendQueue(outbox: outbox, generation: generation)
         }
-        return !Task.isCancelled && self.lastError == nil && self.capability == .listed
+        return !Task.isCancelled
+            && self.lastError == nil
+            && self.capability == .listed
+            && !self.store.document.pendingJournalTurnOff
     }
 
     private func grantCanContinue(_ generation: Int) -> Bool {
@@ -894,7 +964,9 @@ public final class PhotosLibraryEngine {
     public func foreground() async {
         guard self.foregroundActive, !self.isUITestFixture else { return }
         if self.isForegroundRunning || self.foregroundLoopTask != nil {
-            self.hasPendingForeground = true
+            if self.turningOffCount == 0 {
+                self.hasPendingForeground = true
+            }
             return
         }
         let loopTask = Task { @MainActor [weak self] in
@@ -903,15 +975,16 @@ public final class PhotosLibraryEngine {
             defer {
                 self.isForegroundRunning = false
                 self.foregroundLoopTask = nil
+                self.notifyLifecycleWaiters()
             }
             while true {
                 self.hasPendingForeground = false
-                await self.runForegroundOnce(inlineChanges: false)
-                if !self.hasPendingForeground || !self.foregroundActive || self.isUITestFixture || Task.isCancelled {
+                await self.runForegroundOnce(inlineChanges: false, fromGrant: false)
+                if !self.hasPendingForeground || self.turningOffCount > 0 || !self.foregroundActive || self.isUITestFixture || Task.isCancelled {
                     break
                 }
             }
-            if self.nextCheck == nil {
+            if self.nextCheck == nil && self.document.enabled {
                 self.scheduleCheck(after: .seconds(60))
             }
         }
@@ -922,7 +995,10 @@ public final class PhotosLibraryEngine {
     private func noteGenerationBumpIfForeground(_ generation: Int) -> Bool {
         guard !Task.isCancelled else { return false }
         if generation != self.workGeneration {
-            if self.foregroundActive {
+            if self.foregroundActive
+                && self.turningOffCount == 0
+                && (self.store.document.enabled || self.store.document.pendingJournalTurnOff)
+            {
                 self.hasPendingForeground = true
             }
             return false
@@ -930,7 +1006,7 @@ public final class PhotosLibraryEngine {
         return true
     }
 
-    private func runForegroundOnce(inlineChanges: Bool = false) async {
+    private func runForegroundOnce(inlineChanges: Bool = false, fromGrant: Bool = false) async {
         let generation = self.workGeneration
         self.access = self.media.photosAccess()
         guard self.isPaired() else {
@@ -940,12 +1016,25 @@ public final class PhotosLibraryEngine {
         }
         let cap = await self.refreshCapability()
         guard self.noteGenerationBumpIfForeground(generation) else { return }
-        guard cap == .listed else {
-            if cap == .notListed {
-                self.journalSummary = nil
+        if cap == .notListed {
+            self.journalSummary = nil
+            if self.store.document.pendingJournalTurnOff && self.turningOffCount == 0 {
+                self.store.document.pendingJournalTurnOff = false
+                self.syncStore()
             }
             return
         }
+        guard cap == .listed else {
+            if self.store.document.pendingJournalTurnOff && self.turningOffCount == 0 {
+                self.scheduleRetry()
+            }
+            return
+        }
+        guard self.turningOffCount == 0 else { return }
+        guard await self.sendPendingTurnOff(fromGrant: fromGrant, bypassTurnOffCount: false) else {
+            return
+        }
+        guard self.capability == .listed, self.noteGenerationBumpIfForeground(generation) else { return }
         guard await self.sendPendingPauseChoice() else {
             // A turn-off on another device supersedes an outstanding pause/resume.
             if self.noteGenerationBumpIfForeground(generation), self.store.document.pendingJournalPause != nil {
@@ -958,7 +1047,9 @@ public final class PhotosLibraryEngine {
         // journal makes the Photos row visible without enabling the source or creating a
         // holding area before the owner turns Photos on.
         await self.reportDeviceStatus(access: self.access, scanPaused: false)
-        guard self.capability == .listed else { return }
+        guard self.capability == .listed, self.turningOffCount == 0,
+              self.noteGenerationBumpIfForeground(generation)
+        else { return }
         await self.refreshJournalState()
         guard self.capability == .listed else { return }
         guard self.noteGenerationBumpIfForeground(generation) else { return }
@@ -970,6 +1061,7 @@ public final class PhotosLibraryEngine {
     /// and full PhotoKit access is granted, start observing changes, and run the initial
     /// metadata-only scan.
     public func enableAndScan() async -> Bool {
+        let startEpoch = self.pairingEpoch
         guard self.isPaired() else { return false }
         let cap = await self.refreshCapability()
         guard cap == .listed else {
@@ -988,6 +1080,30 @@ public final class PhotosLibraryEngine {
             await self.reportDeviceStatus(access: access, scanPaused: false)
             return false
         }
+        while !Task.isCancelled
+            && (self.turningOffCount > 0 || self.sendingTurnOff || self.hasActiveWork || self.hasActiveBackgroundLoops)
+        {
+            await self.waitForLifecycleChange()
+        }
+        guard !Task.isCancelled, self.pairingEpoch == startEpoch, self.isPaired(),
+              self.capability == .listed, self.media.photosAccess() == .full
+        else { return false }
+        if self.store.document.pendingJournalTurnOff {
+            guard await self.sendPendingTurnOff(fromGrant: false, bypassTurnOffCount: false) else {
+                return false
+            }
+            guard !Task.isCancelled, self.pairingEpoch == startEpoch, self.isPaired(),
+                  self.capability == .listed, self.media.photosAccess() == .full
+            else { return false }
+        }
+        self.hasPendingForeground = false
+        self.hasPendingLibraryChange = false
+        self.invalidateWork()
+        self.journalStateRevision += 1
+        if self.journalSummary?.state == "off" {
+            self.journalSummary = nil
+        }
+        self.activatingScanEpoch = startEpoch
         self.store.document.everEnabled = true
         self.store.document.enabled = true
         self.store.document.paused = false
@@ -995,9 +1111,14 @@ public final class PhotosLibraryEngine {
         self.clearDiscoveryErrors(clearCooldown: true)
         self.media.setPhotosLibraryObserving(true)
         let hint = await self.runFullMetadataScan(activate: true, reason: "initial_enable")
+        if self.activatingScanEpoch == startEpoch {
+            self.activatingScanEpoch = nil
+        }
+        guard self.isDocumentOwned(epoch: startEpoch) else { return false }
         let ok = hint == .healthy
         if ok {
             await self.refreshJournalState()
+            guard self.isDocumentOwned(epoch: startEpoch) else { return false }
             self.scheduleCheck(after: .seconds(5))
         } else if hint.isDeferredToPeer, self.journalSummary?.state == "on" {
             self.scheduleCheck(after: .seconds(5))
@@ -1005,6 +1126,112 @@ public final class PhotosLibraryEngine {
             self.applyForegroundSchedule(discovery: hint, poll: .skipped)
         }
         return ok
+    }
+
+    /// Turn off Photos locally right away, clear queued copies, unwind any in-flight scan or
+    /// transfer work, and sync the turn-off to the paired journal (persisting for replay if offline).
+    public func turnOffWithJournalSync() async {
+        let wasPaired = self.isPaired()
+        self.turningOffCount += 1
+        defer {
+            self.turningOffCount -= 1
+            self.notifyLifecycleWaiters()
+        }
+        self.pairingEpoch &+= 1
+        let turnOffEpoch = self.pairingEpoch
+        self.activatingScanEpoch = nil
+        self.hasPendingForeground = false
+        self.hasPendingLibraryChange = false
+        self.invalidateWork()
+        self.media.setPhotosLibraryObserving(false)
+        self.store.document.enabled = false
+        self.store.document.paused = false
+        self.store.document.pendingJournalPause = nil
+        self.store.document.pendingJournalTurnOff = wasPaired
+        self.store.document.scanComplete = false
+        self.store.document.itemsChecked = 0
+        self.store.document.itemsTotal = 0
+        self.store.document.changeToken = nil
+        self.scanChecked = 0
+        self.scanTotal = 0
+        self.journalSummary = nil
+        self.lastError = nil
+        self.clearDiscoveryErrors(clearCooldown: true)
+
+        await self.outbox?.clearQueued()
+        while !Task.isCancelled && (self.sendingTurnOff || self.hasActiveWork || self.hasActiveBackgroundLoops) {
+            await self.waitForLifecycleChange()
+        }
+        guard !Task.isCancelled else { return }
+        await self.outbox?.clearQueued()
+        guard self.pairingEpoch == turnOffEpoch, self.store.document.pendingJournalTurnOff, self.isPaired() else {
+            return
+        }
+        _ = await self.sendPendingTurnOff(fromGrant: false, bypassTurnOffCount: true)
+    }
+
+    private func sendPendingTurnOff(fromGrant: Bool = false, bypassTurnOffCount: Bool = false) async -> Bool {
+        guard self.store.document.pendingJournalTurnOff else { return true }
+        if !bypassTurnOffCount && self.turningOffCount > 0 {
+            return false
+        }
+        let activeWorkBusy = self.isScanning
+            || self.isSyncingCopies
+            || self.isHandlingLibraryChange
+            || self.changeLoopTask != nil
+            || (!fromGrant && self.grantRunning)
+        if activeWorkBusy {
+            self.scheduleRetry()
+            return false
+        }
+        guard !self.sendingTurnOff, self.isPaired() else { return false }
+        self.sendingTurnOff = true
+        defer {
+            self.sendingTurnOff = false
+            self.notifyLifecycleWaiters()
+        }
+        let epoch = self.pairingEpoch
+        await self.outbox?.clearQueued()
+        guard self.pairingEpoch == epoch, self.store.document.pendingJournalTurnOff, self.isPaired() else {
+            return false
+        }
+        do {
+            let summary = try await self.transport.postTurnOff()
+            guard self.pairingEpoch == epoch else { return false }
+            if self.store.document.pendingJournalTurnOff {
+                self.store.document.pendingJournalTurnOff = false
+                self.lastError = nil
+                if let summary {
+                    self.journalSummary = summary
+                    self.journalStateRevision += 1
+                    self.syncStore()
+                } else {
+                    self.syncStore()
+                    await self.refreshJournalState()
+                }
+            }
+            return true
+        } catch let transportError as PhotosLibraryTransportError where transportError == .httpStatus(400) {
+            guard self.pairingEpoch == epoch else { return false }
+            if self.store.document.pendingJournalTurnOff {
+                self.store.document.pendingJournalTurnOff = false
+                self.lastError = nil
+                self.syncStore()
+                await self.refreshJournalState()
+            }
+            return true
+        } catch let transportError as PhotosLibraryTransportError where transportError == .httpStatus(404) {
+            guard self.pairingEpoch == epoch else { return false }
+            self.handleTransportError(transportError, logMessage: "photos library turn off unsupported")
+            self.store.document.pendingJournalTurnOff = false
+            self.syncStore()
+            return true
+        } catch {
+            guard self.pairingEpoch == epoch else { return false }
+            self.handleTransportError(error, logMessage: "photos library turn off sync failed")
+            self.scheduleRetry()
+            return false
+        }
     }
 
     public func pause() {
@@ -1058,6 +1285,7 @@ public final class PhotosLibraryEngine {
     /// permission untouched.
     public func restartFirstSetup() {
         self.pairingEpoch &+= 1
+        self.activatingScanEpoch = nil
         self.media.setPhotosLibraryObserving(false)
         self.invalidateWork()
         self.resetBreaker(reason: "new pairing")
@@ -1075,6 +1303,7 @@ public final class PhotosLibraryEngine {
         self.journalSummary = nil
         self.lastPromptResult = nil
         self.lastError = nil
+        self.notifyLifecycleWaiters()
     }
 
     private func withTransientScanRetry(
@@ -1159,7 +1388,10 @@ public final class PhotosLibraryEngine {
     private func runFullMetadataScan(activate: Bool = false, reason: String = "manual") async -> DiscoveryScheduleHint {
         guard !self.isScanning else { return .alreadyRunning }
         self.isScanning = true
-        defer { self.isScanning = false }
+        defer {
+            self.isScanning = false
+            self.notifyLifecycleWaiters()
+        }
         let generation = self.workGeneration
         let epoch = self.pairingEpoch
         guard self.isPaired() else { return .retry }
@@ -1227,6 +1459,9 @@ public final class PhotosLibraryEngine {
                     try await transport.postScanStart(payload)
                 }
                 guard self.isDocumentOwned(epoch: epoch) else { throw CancellationError() }
+                if activate && self.activatingScanEpoch == epoch {
+                    self.activatingScanEpoch = nil
+                }
                 attempt.scanStartedOnJournal = true
                 self.store.document.pendingRecoveryScan = true
                 self.syncStore()
@@ -1327,6 +1562,12 @@ public final class PhotosLibraryEngine {
                 let until = self.recordPeerDeferral(stage: "full_scan")
                 return .deferredToPeer(until)
             }
+            if let transportError = error as? PhotosLibraryTransportError,
+               transportError == .httpStatus(400) || transportError == .httpStatus(409)
+            {
+                await self.refreshJournalState()
+                guard self.isDocumentOwned(epoch: epoch) else { return .healthy }
+            }
             if let transportError = error as? PhotosLibraryTransportError, transportError == .httpStatus(422) {
                 await self.refreshJournalState()
                 guard self.isDocumentOwned(epoch: epoch) else { return .healthy }
@@ -1400,7 +1641,10 @@ public final class PhotosLibraryEngine {
         }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.changeLoopTask = nil }
+            defer {
+                self.changeLoopTask = nil
+                self.notifyLifecycleWaiters()
+            }
             await self.runLibraryChangeLoop()
         }
         self.changeLoopTask = task
@@ -1409,7 +1653,10 @@ public final class PhotosLibraryEngine {
 
     private func runLibraryChangeLoop() async {
         self.isHandlingLibraryChange = true
-        defer { self.isHandlingLibraryChange = false }
+        defer {
+            self.isHandlingLibraryChange = false
+            self.notifyLifecycleWaiters()
+        }
         repeat {
             self.hasPendingLibraryChange = false
             await self.runLibraryChangedOnce()
@@ -1550,12 +1797,26 @@ public final class PhotosLibraryEngine {
                         )
                         discoveryHint = await self.attemptRecoveryFullScan(reason: "http_413", generation: generation)
                     } catch let transportError as PhotosLibraryTransportError where transportError == .httpStatus(409) {
+                        await self.refreshJournalState()
+                        guard self.isDocumentOwned(epoch: epoch) else { return }
                         self.emitDiagnostic(
                             severity: .warning,
                             message: "photos journal requested full scan",
                             detail: "error=scan_restart_409 action=full_scan"
                         )
                         discoveryHint = await self.attemptRecoveryFullScan(reason: "scan_restart_409", generation: generation)
+                    } catch let transportError as PhotosLibraryTransportError where transportError == .httpStatus(400) {
+                        await self.refreshJournalState()
+                        guard self.isDocumentOwned(epoch: epoch) else { return }
+                        self.handleTransportError(transportError, logMessage: "photos library delta sync failed")
+                        let code = "scan_changes:\(self.compactErrorCode(transportError))"
+                        self.recordDiscoveryError(code, countFailure: !self.isSelfResolvingDiscoveryError(transportError))
+                        self.emitDiagnostic(
+                            severity: .error,
+                            message: "photos changes send failed",
+                            detail: "error=\(code)"
+                        )
+                        discoveryHint = .retry
                     } catch let transportError as PhotosLibraryTransportError where transportError == .higherFidelityPeerActive {
                         await self.refreshJournalState()
                         guard self.isDocumentOwned(epoch: epoch) else { return }
@@ -1660,7 +1921,10 @@ public final class PhotosLibraryEngine {
         guard self.canDeliver(generation) else { return (0, .skipped) } // leaseMore: false
         self.isSyncingCopies = true
         self.moreCopiesReady = false
-        defer { self.isSyncingCopies = false }
+        defer {
+            self.isSyncingCopies = false
+            self.notifyLifecycleWaiters()
+        }
         let cap = await self.refreshCapability()
         guard self.canDeliver(generation), cap == .listed else {
             if self.canDeliver(generation) && cap != .notListed {

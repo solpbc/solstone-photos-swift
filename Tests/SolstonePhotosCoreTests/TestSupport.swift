@@ -64,9 +64,15 @@ final class FakePhotosMedia: PhotosLibraryMediaAccess, @unchecked Sendable {
     var originalDigestCalls: [String] = []
     var observing = false
     var currentAvailability: PhotosLibraryAvailabilityState = .available
+    var requestAccessHook: (@Sendable () async -> PhotosAccessState)?
 
     func photosAccess() -> PhotosAccessState { self.currentAccess }
     func requestPhotosAccess() async -> PhotosAccessState {
+        if let hook = self.requestAccessHook {
+            let result = await hook()
+            self.currentAccess = result
+            return result
+        }
         self.currentAccess = self.promptResult
         return self.promptResult
     }
@@ -132,6 +138,7 @@ final class FakePhotosMedia: PhotosLibraryMediaAccess, @unchecked Sendable {
 
 final class FakePhotosTransport: PhotosLibraryTransport, @unchecked Sendable {
     var capabilityResult: Bool? = true
+    var capabilityCheckCount = 0
     var scanStarts: [PhotosScanStartPayload] = []
     var scanBatches: [PhotosScanBatchPayload] = []
     var scanFinishes: [PhotosScanFinishPayload] = []
@@ -143,35 +150,60 @@ final class FakePhotosTransport: PhotosLibraryTransport, @unchecked Sendable {
     var dashboardFetchResultOverride: PhotosDashboardFetchResult?
     var dashboardFetchCount = 0
     var scanStartError: (any Error)?
+    var scanBatchError: (any Error)?
+    var scanFinishError: (any Error)?
     var scanChangesError: (any Error)?
+    var onScanStart: (@Sendable (PhotosScanStartPayload) async throws -> Void)?
     var onScanChanges: (@MainActor @Sendable () -> Void)?
+    var onScanChangesAsync: (@Sendable () async throws -> Void)?
+    var onDashboardFetch: (@Sendable () async -> PhotosDashboardFetchResult?)?
     var copyReply: (@Sendable (PhotosCopyUploadPayload) async throws -> PhotosCopyReceipt)?
     var pauseCount = 0
     var resumeCount = 0
+    var turnOffCount = 0
+    var turnOffSummary: PhotosJournalDashboardSummary?
+    var turnOffError: (any Error)?
+    var onTurnOff: (@Sendable () async throws -> PhotosJournalDashboardSummary?)?
+    var eventLog: [String] = []
 
-    func checkCapability() async -> Bool? { self.capabilityResult }
+    func checkCapability() async -> Bool? {
+        self.capabilityCheckCount += 1
+        return self.capabilityResult
+    }
 
     func postScanStart(_ payload: PhotosScanStartPayload) async throws {
         self.scanStarts.append(payload)
+        self.eventLog.append("scan_start")
+        if let hook = self.onScanStart {
+            try await hook(payload)
+            return
+        }
         if let err = self.scanStartError { throw err }
     }
 
     func postScanBatch(_ payload: PhotosScanBatchPayload) async throws {
         self.scanBatches.append(payload)
+        self.eventLog.append("scan_batch")
+        if let err = self.scanBatchError { throw err }
     }
 
     func postScanFinish(_ payload: PhotosScanFinishPayload) async throws {
         self.scanFinishes.append(payload)
+        self.eventLog.append("scan_finish")
+        if let err = self.scanFinishError { throw err }
     }
 
     func postScanChanges(_ payload: PhotosScanChangesPayload) async throws {
         self.scanChanges.append(payload)
+        self.eventLog.append("scan_changes")
         if let hook = self.onScanChanges { await hook() }
+        if let asyncHook = self.onScanChangesAsync { try await asyncHook() }
         if let err = self.scanChangesError { throw err }
     }
 
     func postStatus(_ payload: PhotosDeviceStatusPayload) async throws {
         self.statuses.append(payload)
+        self.eventLog.append("status")
     }
 
     func fetchWanted(limit: Int) async throws -> PhotosWantedResponse {
@@ -195,6 +227,10 @@ final class FakePhotosTransport: PhotosLibraryTransport, @unchecked Sendable {
 
     func fetchDashboardStateResult() async -> PhotosDashboardFetchResult {
         self.dashboardFetchCount += 1
+        self.eventLog.append("dashboard")
+        if let hook = self.onDashboardFetch, let custom = await hook() {
+            return custom
+        }
         if let override = self.dashboardFetchResultOverride {
             return override
         }
@@ -204,8 +240,25 @@ final class FakePhotosTransport: PhotosLibraryTransport, @unchecked Sendable {
         return .failed
     }
 
-    func postPause() async throws { self.pauseCount += 1 }
-    func postResume() async throws { self.resumeCount += 1 }
+    func postPause() async throws {
+        self.pauseCount += 1
+        self.eventLog.append("pause")
+    }
+
+    func postResume() async throws {
+        self.resumeCount += 1
+        self.eventLog.append("resume")
+    }
+
+    func postTurnOff() async throws -> PhotosJournalDashboardSummary? {
+        self.turnOffCount += 1
+        self.eventLog.append("turn_off")
+        if let hook = self.onTurnOff {
+            return try await hook()
+        }
+        if let err = self.turnOffError { throw err }
+        return self.turnOffSummary
+    }
 }
 
 final class FakePhotosOutbox: PhotosOutbox, @unchecked Sendable {
@@ -215,6 +268,7 @@ final class FakePhotosOutbox: PhotosOutbox, @unchecked Sendable {
     var heldIDs: Set<String> = []
     var stageError: (any Error)?
     var kickCount = 0
+    var clearQueuedCount = 0
     var progress = PhotosSendProgress(settled: 0, inFlight: 0, photosWaiting: 0, endpointHeld: false, retryDueIn: nil)
 
     func awaitSpoolLoaded() async -> Bool { self.spoolLoaded }
@@ -231,6 +285,11 @@ final class FakePhotosOutbox: PhotosOutbox, @unchecked Sendable {
     func ingestCapability() async -> PhotosIngestCapability { self.capability }
     func kick() async { self.kickCount += 1 }
     func sendProgress() async -> PhotosSendProgress { self.progress }
+    func clearQueued() async {
+        self.clearQueuedCount += 1
+        self.staged.removeAll()
+        self.heldIDs.removeAll()
+    }
 }
 
 nonisolated func makeSampleAssetRow(

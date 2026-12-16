@@ -151,4 +151,10 @@ public nonisolated protocol PhotosOutbox: Sendable {
     /// Asks the send queue to look for work now.
     func kick() async
     func sendProgress() async -> PhotosSendProgress
+    /// Drops all queued or attention-held photo copies when Photos is turned off.
+    func clearQueued() async
+}
+
+public nonisolated extension PhotosOutbox {
+    func clearQueued() async {}
 }
